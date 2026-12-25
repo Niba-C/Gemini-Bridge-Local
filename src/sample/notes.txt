@@ -1,0 +1,2 @@
+Sample companion file. Leave it unchanged during the RED to GREEN test.
+

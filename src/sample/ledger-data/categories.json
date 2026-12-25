@@ -1,0 +1,6 @@
+{
+  "categories": [
+    {"id": "groceries", "monthly_limit_cents": 4500},
+    {"id": "transit", "monthly_limit_cents": 3000}
+  ]
+}

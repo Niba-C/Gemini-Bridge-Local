@@ -1,0 +1,27 @@
+# macOS metadata
+.DS_Store
+._*
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Build artifacts & offline caches
+vendor/
+dist/
+*.zip
+*.zip.sha256
+*.app/
+.build/
+*.xcodeproj/
+*.xcworkspace/
+
+# Local secrets & logs
+.env
+.env.*
+*.pem
+*.key
+*.log

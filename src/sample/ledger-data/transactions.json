@@ -1,0 +1,7 @@
+{
+  "transactions": [
+    {"id": "txn_001", "category": "groceries", "amount_cents": 1300, "status": "posted"},
+    {"id": "txn_002", "category": "groceries", "amount_cents": 350, "status": "posted"},
+    {"id": "txn_003", "category": "groceries", "amount_cents": 420, "status": "pending"}
+  ]
+}
