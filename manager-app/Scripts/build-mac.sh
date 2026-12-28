@@ -16,7 +16,10 @@ cache="$(/usr/bin/mktemp -d /tmp/gb-manager-modules.XXXXXX)"
 trap '/bin/rm -rf "$cache"' EXIT
 
 umask 022
-/bin/rm -rf "$app"
+if [[ -e "$app" || -L "$app" ]]; then
+  echo "请选择新的输出路径，已有的应用不会被覆盖。" >&2
+  exit 1
+fi
 /bin/mkdir -p -m 755 "$app/Contents/MacOS"
 /bin/cp "$root/Info.plist" "$app/Contents/Info.plist"
 /bin/chmod 644 "$app/Contents/Info.plist"
@@ -24,21 +27,25 @@ umask 022
 /bin/cp "$root/Resources/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
 /bin/chmod 644 "$app/Contents/Resources/AppIcon.icns"
 
+# Keep the linker's LC_UUID. A signed binary without it can be rejected by dyld.
 /usr/bin/xcrun swiftc -target arm64-apple-macosx14.0 -module-cache-path "$cache" \
   -parse-as-library -O \
   -framework SwiftUI -framework AppKit -framework UniformTypeIdentifiers \
   "$root/Sources/ManagerCore.swift" \
   "$root/Sources/BridgeCLI.swift" \
   "$root/Sources/BridgeStore.swift" \
+  "$root/Sources/MenuBarView.swift" \
   "$root/Sources/OverviewView.swift" \
-  "$root/Sources/ProjectsView.swift" \
-  "$root/Sources/TasksView.swift" \
+  "$root/Sources/DaemonAndDCCView.swift" \
+  "$root/Sources/WorkspacesView.swift" \
+  "$root/Sources/ModulesView.swift" \
   "$root/Sources/DiagnosticsView.swift" \
-  "$root/Sources/HistoryAndLogsView.swift" \
+  "$root/Sources/SnapshotsView.swift" \
   "$root/Sources/GeminiBridgeManagerApp.swift" \
   -o "$app/Contents/MacOS/GeminiBridgeManager"
 
 /bin/chmod 755 "$app" "$app/Contents" "$app/Contents/MacOS" "$app/Contents/MacOS/GeminiBridgeManager"
 /usr/bin/codesign --force --sign - "$app"
 /usr/bin/codesign --verify --strict "$app"
+/usr/bin/xcrun dwarfdump --uuid "$app/Contents/MacOS/GeminiBridgeManager" | /usr/bin/grep -E '^UUID: [0-9A-Fa-f-]{36} \(arm64\)'
 printf '构建并签名通过：%s\n' "$app"

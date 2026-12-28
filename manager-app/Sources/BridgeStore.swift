@@ -2,526 +2,291 @@ import AppKit
 import Foundation
 import Observation
 
-@Observable
 @MainActor
-public final class BridgeStore {
-    public var installations: [BridgeInstallation] = []
-    public var selectedInstallation: BridgeInstallation?
-
-    public var doctor: DoctorReport?
-    public var connectorCommand: String?
-    public var projects: [ProjectInfo] = []
-    public var tasksByProject: [String: [PresetTask]] = [:]
-
-    public var selectedTaskProject: String?
-    public var lastScan: TaskScanResponse?
-    public var toolchain: ToolchainReport?
-    public var toolchainLoading = false
-    public var toolchainError: String?
-
-    public var selectedDiagnoseProject: String?
-    public var diagnoseReport: DiagnoseReport?
-
-    public var selectedHistoryProject: String?
-    public var historyPlans: [ChangePlanSummary] = []
-    public var historyStatusMessage: String?
-    public var selectedPlanDetail: HistoryShowResponse?
-    public var restorePreview: RestorePreviewResponse?
-
-    public var logLines: [String] = []
-
-    public var inFlightCount = 0
-    public var isLoading: Bool { inFlightCount > 0 }
-    public var statusBanner: BannerMessage?
-
-    private var refreshToken = 0
-    private var toolchainToken = 0
-    private var diagnoseToken = 0
-    private var historyToken = 0
-
-    public struct BannerMessage: Identifiable, Equatable {
-        public let id = UUID()
-        public let isError: Bool
-        public let text: String
+@Observable
+final class BridgeStore {
+    struct Banner: Identifiable {
+        let id = UUID()
+        let text: String
+        let isError: Bool
+    }
+    struct Conflict: Identifiable {
+        let id = UUID()
+        let command: OwnerCommand
+        let paths: [String]
     }
 
-    public init() {
-        discoverInstallations()
+    private(set) var installations: [BridgeInstallation] = []
+    private(set) var report: DoctorReport?
+    private(set) var rawReport = ""
+    private(set) var config: ClientConfigSnippet?
+    private(set) var workspaces: [WorkspaceEntry] = []
+    private(set) var snapshotList: SnapshotList?
+    private(set) var details: [String: SnapshotDetail] = [:]
+    private(set) var activity: [ActivityEntry] = []
+    private(set) var companions: [CompanionReport.Row] = []
+    private(set) var network: NetworkReport?
+    private(set) var configCopied = false
+    var outputLines = 80
+    var menuIcon: String {
+        if !daemonUp { return "bolt.slash" }
+        if paused { return "pause.circle.fill" }
+        if running > 0 { return "play.circle.fill" }
+        return report?.ready == true ? "checkmark.circle" : "exclamationmark.circle"
     }
-
-    private var cli: BridgeCLI? {
-        selectedInstallation.map { BridgeCLI(bridgeURL: $0.bridgeURL) }
-    }
-
-    public func discoverInstallations() {
-        let found = BridgePrefixDiscovery.discover()
-        installations = found
-        if let current = selectedInstallation, found.contains(current) {
-            return
+    var clientText: String {
+        guard let client = report?.clientActivity, let seen = client.lastSeenAt else {
+            return "尚未收到 Gemini / MCP 通信"
         }
-        selectedInstallation = found.first(where: { $0.version == "0.8.1" }) ?? found.first
+        let seconds = max(0, Int(Date.now.timeIntervalSince1970 - seen))
+        return "Gemini / MCP · \(seconds) 秒前 · \(client.lastTool ?? "")"
+    }
+    var diagnosticSummary: String {
+        let errors = activity.filter { !$0.ok }.prefix(10).map { "\($0.tool) · \($0.error ?? "未知错误")" }
+        let available = tools.compactMap { $0.value == nil ? nil : $0.key }.sorted()
+        return (["Gemini Bridge \(report?.displayVersion ?? "—") · \(stateText)", clientText,
+                 "工具链 " + available.joined(separator: "、"), "近期错误 \(errors.count) 条"] + errors).joined(separator: "\n")
+    }
+    private(set) var sessions: [AgentSessionSummary] = []
+    private(set) var session: AgentSessionSummary?
+    private(set) var editors: [EditorSession] = []
+    private(set) var tools: [String: String?] = [:]
+    private(set) var logText = ""
+    private(set) var loading = false
+    private(set) var mutating = false
+    private(set) var pluginCommand: String?
+    var banner: Banner?
+    var conflict: Conflict?
+
+    @ObservationIgnored private var refreshID = UUID()
+    @ObservationIgnored private var monitoring = false
+    @ObservationIgnored private var sessionID: String?
+    @ObservationIgnored private var logSource = "daemon"
+    @ObservationIgnored private let home: URL
+
+    init(home: URL = FileManager.default.homeDirectoryForCurrentUser) {
+        self.home = home
+        discover()
     }
 
-    public func selectInstallation(_ install: BridgeInstallation) {
-        selectedInstallation = install
-        refreshToken += 1
-        toolchainToken += 1
-        diagnoseToken += 1
-        historyToken += 1
-        doctor = nil
-        connectorCommand = nil
-        projects = []
-        tasksByProject = [:]
-        selectedTaskProject = nil
-        lastScan = nil
-        toolchain = nil
-        toolchainLoading = false
-        toolchainError = nil
-        selectedDiagnoseProject = nil
-        diagnoseReport = nil
-        selectedHistoryProject = nil
-        historyPlans = []
-        historyStatusMessage = nil
-        selectedPlanDetail = nil
-        restorePreview = nil
-        logLines = []
-        Task { _ = await refreshAll() }
+    var current: BridgeInstallation? { installations.first(where: \.isCurrent) }
+    var paused: Bool { report?.paused == true }
+    var daemonUp: Bool { report?.daemon?.alive == true }
+    var dccEnabled: Bool { report?.modules?.dcc3D == true }
+    var running: Int { report?.activeSessions ?? 0 }
+    var stateText: String {
+        guard current != nil else { return "未安装" }
+        guard let report else { return loading ? "正在检查" : "状态未知" }
+        if !report.enabled { return "连接器已停用" }
+        if paused { return "已暂停" }
+        if !daemonUp { return "Daemon 离线" }
+        return report.ready ? "已就绪" : "请登记工作区"
     }
 
-    public func setBanner(_ text: String, isError: Bool = false) {
-        statusBanner = BannerMessage(isError: isError, text: text)
+    private var cli: BridgeCLI? { current.map { BridgeCLI(bridgeURL: $0.bridgeURL) } }
+
+    func discover() {
+        installations = BridgePrefixDiscovery.discover(homeDirectory: home)
     }
 
-    public func clearBanner() {
-        statusBanner = nil
+    func notify(_ text: String, error: Bool = false) {
+        banner = Banner(text: text, isError: error)
     }
 
-    @discardableResult
-    public func refreshAll() async -> Bool {
+    func copy(_ text: String, name: String) {
+        NSPasteboard.general.clearContents()
+        if NSPasteboard.general.setString(text, forType: .string) {
+            if text == config?.gemini || text == config?.claudeJSON { configCopied = true }
+            notify("已复制\(name)")
+        } else {
+            notify("无法写入剪贴板", error: true)
+        }
+    }
+
+    func refresh() async {
+        discover()
+        let id = UUID()
+        refreshID = id
         guard let cli else {
-            setBanner("未在本机找到可用的 Gemini Bridge v0.7.0+ 安装目录（~/.local/share/gemini-bridge-local-v*）。", isError: true)
-            return false
-        }
-        refreshToken += 1
-        let myToken = refreshToken
-        inFlightCount += 1
-        defer { inFlightCount = max(0, inFlightCount - 1) }
-        do {
-            let doc = try await cli.doctor()
-            guard myToken == refreshToken else { return false }
-            doctor = doc
-            if doc.projects > 0 && !doc.profile.hasSuffix("-personal-edit") {
-                projects = []
-                tasksByProject = [:]
-                setBanner("当前安装处于非个人编辑模式（\(doc.profile)），图形化管理工具仅支持 Personal Edit Mode。", isError: true)
-                return false
-            }
-
-            async let projTask = cli.projectsDetail()
-            async let cmdTask = cli.commandPath()
-            async let taskListTask = cli.taskList()
-
-            let projResp = try await projTask
-            let cmd = try? await cmdTask
-            let tasksResp = try await taskListTask
-            guard myToken == refreshToken else { return false }
-
-            connectorCommand = cmd ?? selectedInstallation?.geminiURL.path
-            let list = projResp.projects.map { (name, info) in
-                ProjectInfo(
-                    name: name,
-                    path: info.path,
-                    editable: info.editable,
-                    isDefault: projResp.defaultProject == name,
-                    generation: info.generation,
-                    tasksTotal: info.tasksTotal,
-                    tasksEnabled: info.tasksEnabled
-                )
-            }.sorted { lhs, rhs in
-                if lhs.isDefault != rhs.isDefault { return lhs.isDefault }
-                return lhs.name < rhs.name
-            }
-            projects = list
-            tasksByProject = tasksResp.projects
-
-            let defaultName = projResp.defaultProject ?? list.first?.name
-            if selectedTaskProject == nil || !list.contains(where: { $0.name == selectedTaskProject }) {
-                selectedTaskProject = defaultName
-            }
-            if selectedDiagnoseProject == nil || !list.contains(where: { $0.name == selectedDiagnoseProject }) {
-                selectedDiagnoseProject = defaultName
-            }
-            let editableFirst = list.first(where: { $0.editable })?.name
-            if selectedHistoryProject == nil || !list.contains(where: { $0.name == selectedHistoryProject && $0.editable }) {
-                selectedHistoryProject = editableFirst
-            }
-            if BridgePrefixDiscovery.compareVersions(doc.localVersion, "0.8.0") != .orderedAscending {
-                let targetProj = selectedTaskProject
-                Task { await self.loadToolchain(project: targetProj) }
-            } else {
-                toolchain = nil
-                toolchainError = nil
-            }
-            return true
-        } catch {
-            if myToken == refreshToken {
-                setBanner(error.localizedDescription, isError: true)
-            }
-            return false
-        }
-    }
-
-    public func toggleConnector() async {
-        guard let cli, let doctor else { return }
-        inFlightCount += 1
-        defer { inFlightCount = max(0, inFlightCount - 1) }
-        do {
-            let target = !doctor.enabled
-            try await cli.setEnabled(target)
-            if await refreshAll() {
-                setBanner(target ? "连接器已开启，Gemini Mac 现在可以连接。" : "连接器已暂停，Gemini Mac 暂时无法访问项目。")
-            }
-        } catch {
-            setBanner(error.localizedDescription, isError: true)
-        }
-    }
-
-    public func addProject(
-        url: URL,
-        name: String,
-        editable: Bool,
-        makeDefault: Bool,
-        scanTasks: Bool
-    ) async -> String? {
-        guard let cli else { return "未检测到可用的 Bridge 安装。" }
-        let started = url.startAccessingSecurityScopedResource()
-        defer {
-            if started { url.stopAccessingSecurityScopedResource() }
-        }
-        let realPath = url.standardizedFileURL.resolvingSymlinksInPath().path
-        inFlightCount += 1
-        defer { inFlightCount = max(0, inFlightCount - 1) }
-        do {
-            try await cli.addProject(
-                path: realPath,
-                name: name,
-                editable: editable,
-                makeDefault: makeDefault,
-                scanTasks: scanTasks
-            )
-            if await refreshAll() {
-                selectedTaskProject = name
-                selectedDiagnoseProject = name
-                setBanner("已添加项目「\(name)」。")
-            }
-            return nil
-        } catch {
-            return error.localizedDescription
-        }
-    }
-
-    public func removeProject(name: String) async {
-        guard let cli else { return }
-        inFlightCount += 1
-        defer { inFlightCount = max(0, inFlightCount - 1) }
-        do {
-            try await cli.removeProject(name: name)
-            if await refreshAll() {
-                setBanner("已移除项目「\(name)」（本机文件夹与代码未受影响）。")
-            }
-        } catch {
-            setBanner(error.localizedDescription, isError: true)
-        }
-    }
-
-    public func setDefaultProject(name: String) async {
-        guard let cli else { return }
-        inFlightCount += 1
-        defer { inFlightCount = max(0, inFlightCount - 1) }
-        do {
-            let res = try await cli.setDefaultProject(name: name)
-            if res.status == "ok" {
-                if await refreshAll() {
-                    setBanner("已将「\(name)」设为默认项目。")
-                }
-            } else {
-                setBanner(res.zhMessage ?? "设置默认项目失败。", isError: true)
-            }
-        } catch {
-            setBanner(error.localizedDescription, isError: true)
-        }
-    }
-
-    public func setProjectEditable(name: String, editable: Bool) async {
-        guard let cli else { return }
-        inFlightCount += 1
-        defer { inFlightCount = max(0, inFlightCount - 1) }
-        do {
-            let res = try await cli.setProjectEditable(name: name, editable: editable)
-            if res.status == "ok" {
-                if await refreshAll() {
-                    let modeLabel = editable ? "允许编辑" : "只读"
-                    let extra = (res.disabledTasks?.isEmpty == false)
-                        ? "，并自动停用了 \(res.disabledTasks!.count) 条 task 档命令"
-                        : ""
-                    setBanner("项目「\(name)」已切换为\(modeLabel)\(extra)。")
-                }
-            } else {
-                setBanner(res.zhMessage ?? "切换编辑模式失败。", isError: true)
-            }
-        } catch {
-            setBanner(error.localizedDescription, isError: true)
-        }
-    }
-
-    public func loadToolchain(project: String?) async {
-        guard let cli else { return }
-        if let version = selectedInstallation?.version,
-           BridgePrefixDiscovery.compareVersions(version, "0.8.0") == .orderedAscending {
-            toolchain = nil
-            toolchainLoading = false
-            toolchainError = nil
+            report = nil
+            config = nil
+            workspaces = []
+            sessions = []
+            details = [:]
+            activity = []
+            companions = []
+            snapshotList = nil
+            editors = []
+            loading = false
             return
         }
-        if toolchain?.project != project {
-            toolchain = nil
-        }
-        toolchainToken += 1
-        let myToken = toolchainToken
-        toolchainLoading = true
-        toolchainError = nil
+        loading = true
+        defer { if id == refreshID { loading = false } }
         do {
-            let report = try await cli.toolchain(project: project)
-            guard myToken == toolchainToken else { return }
-            toolchain = report
-            toolchainLoading = false
+            async let doc = cli.data(.doctor)
+            async let folders = cli.get(.workspaces, WorkspaceList.self)
+            async let recent = cli.get(.snapshots, SnapshotList.self)
+            async let connections = cli.get(.clientConfig, ClientConfigSnippet.self)
+            let bytes = try await doc
+            let result = try BridgeJSON.decode(DoctorReport.self, bytes)
+            guard id == refreshID else { return }
+            report = result
+            rawReport = BridgeJSON.pretty(bytes)
+            let (areas, saved, client) = try await (folders, recent, connections)
+            guard id == refreshID else { return }
+            workspaces = areas.workspaces
+            snapshotList = saved
+            config = client
+            let available = Set(saved.snapshots.map(\.id))
+            details = details.filter { available.contains($0.key) }
+            await loadActivity()
+            await refreshSessions()
         } catch {
-            guard myToken == toolchainToken else { return }
-            toolchain = nil
-            toolchainError = error.localizedDescription
-            toolchainLoading = false
+            if id == refreshID && !Task.isCancelled {
+                report = nil
+                rawReport = ""
+                activity = []
+                notify(error.localizedDescription, error: true)
+            }
         }
     }
 
-    public func scanTasks(project: String) async {
+    func startMonitoring() {
+        guard !monitoring else { return }
+        monitoring = true
+        Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(4))
+                guard let self else { return }
+                if !self.loading && !self.mutating { await self.refreshOverview() }
+            }
+        }
+    }
+
+    private func loadActivity() async {
+        guard let cli, daemonUp else { activity = []; return }
+        if let response = try? await cli.get(.activity, ActivityReport.self) { activity = response.activity }
+    }
+
+    func refreshOverview() async {
         guard let cli else { return }
-        inFlightCount += 1
-        defer { inFlightCount = max(0, inFlightCount - 1) }
+        let id = refreshID
         do {
-            let resp = try await cli.taskScan(project: project, apply: false)
-            if selectedTaskProject == project {
-                lastScan = resp
-                let count = resp.recommended?.count ?? 0
-                setBanner(count > 0 ? "扫描完成，发现 \(count) 条可推荐的安全预设命令。" : "扫描完成，暂未发现可直接推荐的预设命令。")
+            let bytes = try await cli.data(.doctor)
+            if id != refreshID { return }
+            report = try BridgeJSON.decode(DoctorReport.self, bytes)
+            await loadActivity()
+            let shown = workspaces.map { AccessSummary(name: $0.name, access: $0.access, expiresAt: $0.expiresAt) }
+            if report?.workspaces != shown {
+
+                workspaces = try await cli.get(.workspaces, WorkspaceList.self).workspaces
+            }
+            rawReport = BridgeJSON.pretty(bytes)
+        } catch {
+            if !Task.isCancelled && id == refreshID {
+                report = nil
+                rawReport = ""
+                activity = []
+                notify(error.localizedDescription, error: true)
+            }
+        }
+    }
+
+    func refreshSessions() async {
+        guard let cli else { return }
+        let id = refreshID
+        do {
+            let items = try await cli.get(.sessions, AgentSessions.self)
+            guard id == refreshID else { return }
+            sessions = items.sessions
+            if dccEnabled {
+                let live = try await cli.get(.editors, EditorSessions.self)
+                guard id == refreshID else { return }
+                editors = live.sessions
+                let plugins = try await cli.get(.dccStatus, CompanionReport.self)
+                if id == refreshID { companions = plugins.workspaces }
+            } else {
+                editors = []
+                companions = []
+            }
+            if let key = sessionID, items.sessions.contains(where: { $0.id == key }) {
+                await showSession(key)
+            } else {
+                sessionID = nil
+                session = nil
             }
         } catch {
-            setBanner(error.localizedDescription, isError: true)
+            if !Task.isCancelled { notify(error.localizedDescription, error: true) }
         }
     }
 
-    public func applyAllScanned(project: String, checksOnly: Bool = false) async {
-        guard let cli else { return }
-        inFlightCount += 1
-        defer { inFlightCount = max(0, inFlightCount - 1) }
+    func hideSession() { sessionID = nil; session = nil }
+
+    func showSession(_ id: String) async {
+        sessionID = id
         do {
-            let resp = try await cli.taskScan(project: project, apply: true, checksOnly: checksOnly)
-            if await refreshAll() {
-                lastScan = nil
-                let enabledCount = resp.addedEnabled?.count ?? resp.added?.count ?? 0
-                let disabledCount = resp.addedDisabled?.count ?? 0
-                if disabledCount > 0 {
-                    setBanner("已启用 \(enabledCount) 条命令，并登记 \(disabledCount) 条默认关闭的外部/压测命令（立刻生效，无需重启 Gemini Mac）。")
-                } else {
-                    setBanner("已一键启用 \(enabledCount) 条推荐命令（立刻生效，无需重启 Gemini Mac）。")
+            let output = try await cli?.get(.output(id, outputLines), AgentSessionSummary.self)
+            if id == sessionID { session = output }
+        } catch { notify(error.localizedDescription, error: true) }
+    }
+
+    func showSnapshot(_ id: String) async {
+        if details[id] != nil { return }
+        do {
+            let item = try await cli?.get(.snapshot(id), SnapshotDetail.self)
+            details[id] = item
+        } catch { notify(error.localizedDescription, error: true) }
+    }
+
+    func diff(_ id: String, path: String) async -> SnapshotDiff.File? {
+        do { return try await cli?.get(.diff(id, path), SnapshotDiff.self).entries.first }
+        catch { notify(error.localizedDescription, error: true); return nil }
+    }
+
+    func preview(_ id: String) async -> RollbackPreview? {
+        do { return try await cli?.get(.preview(id), RollbackPreview.self) }
+        catch { notify(error.localizedDescription, error: true); return nil }
+    }
+
+    func diagnostics(_ requested: String? = nil) async {
+        let source = requested ?? logSource
+        guard let cli else { return }
+        logSource = source
+        do {
+            async let env = cli.get(.toolchain, ToolchainReport.self)
+            let tail = try await cli.get(.logs(source), LogTail.self)
+            if source == logSource { logText = tail.lines.joined(separator: "\n") }
+            tools = try await env.toolchains
+            network = try await cli.get(.networkShow, NetworkReport.self)
+        } catch { notify(error.localizedDescription, error: true) }
+    }
+
+    func perform(_ command: OwnerCommand, _ success: String) {
+        guard let cli, !mutating else { return }
+        mutating = true
+        Task {
+            defer { mutating = false }
+            do {
+                let result = try await cli.data(command)
+                if case .networkSet = command { network = try BridgeJSON.decode(NetworkReport.self, result) }
+                if case .networkClear = command { network = try BridgeJSON.decode(NetworkReport.self, result) }
+                if case .plugin = command {
+                    pluginCommand = try BridgeJSON.decode(PluginResult.self, result).command
                 }
-            }
-        } catch {
-            setBanner(error.localizedDescription, isError: true)
-        }
-    }
-
-    public func addTask(
-        project: String,
-        taskID: String,
-        argv: [String],
-        tier: String = "auto",
-        title: String? = nil,
-        description: String? = nil,
-        allowTarget: String? = nil,
-        timeout: Int = 120,
-        assumeYes: Bool = false
-    ) async -> (response: TaskMutationResponse?, error: String?) {
-        guard let cli else { return (nil, "未检测到可用的 Bridge 安装。") }
-        inFlightCount += 1
-        defer { inFlightCount = max(0, inFlightCount - 1) }
-        do {
-            let resp = try await cli.taskAdd(
-                project: project,
-                taskID: taskID,
-                argv: argv,
-                tier: tier,
-                title: title,
-                description: description,
-                allowTarget: allowTarget,
-                timeout: timeout,
-                assumeYes: assumeYes
-            )
-            if resp.status == "ok" {
-                if await refreshAll() {
-                    setBanner(resp.zhMessage ?? "命令已登记，立刻生效。")
+                notify(success)
+                await refresh()
+            } catch BridgeCLIError.drift(let paths) {
+                let retry: OwnerCommand
+                switch command {
+                case .rollback(let id, false): retry = .rollback(id, true)
+                case .single(let id, let path, false): retry = .single(id, path, true)
+                case .range(let id, let head, false): retry = .range(id, head, true)
+                default: notify("仍存在冲突，操作已停止", error: true); return
                 }
-            }
-            return (resp, nil)
-        } catch {
-            return (nil, error.localizedDescription)
-        }
-    }
-
-    public func toggleTask(project: String, taskID: String, enabled: Bool) async {
-        guard let cli else { return }
-        inFlightCount += 1
-        defer { inFlightCount = max(0, inFlightCount - 1) }
-        do {
-            let resp = try await cli.taskSetEnabled(project: project, taskID: taskID, enabled: enabled)
-            if resp.status == "ok" {
-                if await refreshAll() {
-                    setBanner(resp.zhMessage ?? "已更新命令状态。")
-                }
-            } else {
-                setBanner(resp.zhMessage ?? "更新命令状态失败。", isError: true)
-            }
-        } catch {
-            setBanner(error.localizedDescription, isError: true)
-        }
-    }
-
-    public func removeTask(project: String, taskID: String) async {
-        guard let cli else { return }
-        inFlightCount += 1
-        defer { inFlightCount = max(0, inFlightCount - 1) }
-        do {
-            let resp = try await cli.taskRemove(project: project, taskID: taskID)
-            if resp.status == "ok" {
-                if await refreshAll() {
-                    setBanner(resp.zhMessage ?? "已移除命令「\(taskID)」。")
-                }
-            } else {
-                setBanner(resp.zhMessage ?? "移除命令失败。", isError: true)
-            }
-        } catch {
-            setBanner(error.localizedDescription, isError: true)
-        }
-    }
-
-    public func runDiagnose(project: String, categories: [String]) async {
-        guard let cli else { return }
-        diagnoseToken += 1
-        let myToken = diagnoseToken
-        inFlightCount += 1
-        defer { inFlightCount = max(0, inFlightCount - 1) }
-        do {
-            let report = try await cli.diagnose(project: project, categories: categories)
-            guard myToken == diagnoseToken, selectedDiagnoseProject == project else { return }
-            diagnoseReport = report
-        } catch {
-            if myToken == diagnoseToken {
-                setBanner(error.localizedDescription, isError: true)
+                conflict = Conflict(command: retry, paths: paths)
+            } catch {
+                notify(error.localizedDescription, error: true)
             }
         }
-    }
-
-    public func loadHistory(project: String) async {
-        guard let cli else { return }
-        historyToken += 1
-        let myToken = historyToken
-        inFlightCount += 1
-        defer { inFlightCount = max(0, inFlightCount - 1) }
-        selectedPlanDetail = nil
-        restorePreview = nil
-        do {
-            let resp = try await cli.changesList(project: project)
-            guard myToken == historyToken, selectedHistoryProject == project else { return }
-            if resp.status == "ok" {
-                historyPlans = resp.plans ?? []
-                historyStatusMessage = historyPlans.isEmpty ? "该项目暂无修改记录。" : nil
-            } else if resp.reason == "session_busy" {
-                historyPlans = []
-                historyStatusMessage = "该项目当前正在被 Gemini Mac 会话占用，断开连接后可查看完整修改历史。"
-            } else {
-                historyPlans = []
-                historyStatusMessage = "无法加载修改历史（\(resp.reason ?? resp.status)）。"
-            }
-        } catch {
-            if myToken == historyToken {
-                historyStatusMessage = error.localizedDescription
-            }
-        }
-    }
-
-    public func loadPlanDetail(project: String, planID: String) async {
-        guard let cli else { return }
-        restorePreview = nil
-        do {
-            let detail = try await cli.changesShow(project: project, planID: planID)
-            guard selectedHistoryProject == project else { return }
-            selectedPlanDetail = detail
-        } catch {
-            setBanner(error.localizedDescription, isError: true)
-        }
-    }
-
-    public func loadRestorePreview(project: String, planID: String, index: Int) async {
-        guard let cli else { return }
-        do {
-            let preview = try await cli.restorePreview(project: project, planID: planID, index: index)
-            guard selectedHistoryProject == project else { return }
-            restorePreview = preview
-        } catch {
-            setBanner(error.localizedDescription, isError: true)
-        }
-    }
-
-    public func pruneHistory(project: String) async {
-        guard let cli else { return }
-        inFlightCount += 1
-        defer { inFlightCount = max(0, inFlightCount - 1) }
-        do {
-            let resp = try await cli.changesPrune(project: project)
-            if resp.status == "ok" {
-                await loadHistory(project: project)
-                setBanner("已清理项目「\(project)」的旧修改记录。")
-            } else if resp.reason == "session_busy" {
-                setBanner("请先断开 Gemini Mac 连接后再清理修改历史。", isError: true)
-            } else {
-                setBanner("清理失败：\(resp.reason ?? resp.status)", isError: true)
-            }
-        } catch {
-            setBanner(error.localizedDescription, isError: true)
-        }
-    }
-
-    public func loadLogs() async {
-        guard let cli else { return }
-        do {
-            let resp = try await cli.logs(tail: 120)
-            if resp.status == "ok" {
-                logLines = resp.lines
-            } else {
-                logLines = []
-                setBanner(resp.zhMessage ?? "无法读取连接日志。", isError: true)
-            }
-        } catch {
-            setBanner(error.localizedDescription, isError: true)
-        }
-    }
-
-    public func copyToClipboard(_ text: String) {
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(text, forType: .string)
-    }
-
-    public func revealInFinder(path: String) {
-        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
     }
 }

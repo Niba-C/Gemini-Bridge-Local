@@ -1,21 +1,22 @@
-# Gemini Bridge Local (v0.8.1)
+# Gemini Bridge Local (v1.1.0)
 
-**Gemini Bridge Local** 是一个完全运行在本机 macOS（Apple Silicon）上的 **stdio MCP 安全工具链与测试验证网关**，为 Gemini 桌面端（任务模式）或其他兼容 stdio MCP 的客户端提供受控的本机开发工具链调用能力，同时配套原生 SwiftUI 管理应用 **`Gemini Bridge Manager.app`** 和任务模式 Skill。
+**Gemini Bridge Local** 是一个完全运行在本机 macOS（Apple Silicon）上的 **stdio MCP 安全开发桥接器与常驻执行网关**，为 Gemini 桌面端（任务模式）或其他兼容 stdio MCP 的客户端提供受控的本机文件读写、回滚快照、终端会话与可选 3D / DCC（Blender、Unreal Engine）工具链能力，同时配套原生 SwiftUI 管理应用 **`Gemini Bridge Manager.app`** 和任务模式 Skill。
 
-> 本项目基于 [Sword-New-New/Gemini-Bridge](https://github.com/Sword-New-New/Gemini-Bridge)（MIT）本地化改造与演进。更多版本说明见 [src/docs/RELEASE-0.8.1.md](src/docs/RELEASE-0.8.1.md)。
+> 本项目基于 [Sword-New-New/Gemini-Bridge](https://github.com/Sword-New-New/Gemini-Bridge)（MIT）本地化改造与演进。更多版本说明见 [src/docs/RELEASE-1.1.0.md](src/docs/RELEASE-1.1.0.md)，完整自动验收报告见 [docs/DELIVERY-1.1.0.md](docs/DELIVERY-1.1.0.md)。
 
 ---
 
 ## 核心特性
 
-- **20 个固定 Schema MCP 工具**：
-  - **环境探测、静态诊断与 Git 只读**：`workspace_status`、`inspect_toolchain`、`project_overview`、`list_project_files`、`search_code`、`search_many`、`search_project_files`、`read_files`、`read_project_file`、`read_project_image`、`code_outline`、`check_project_syntax`、`diagnose_project`、`git_read`
-  - **安全多文件编辑**：`prepare_project_changes`、`apply_project_change`、`inspect_project_changes`
-  - **白名单预设命令**：`list_project_tasks`、`run_project_check`、`run_project_task`
-- **零任意 Shell 暴露**：只允许执行项目显式登记或安全扫描导入的白名单任务；带有 `live`、`soak`、`e2e`、`stress`、`load`、`bench`、`smoke`、`prod` 等词的 `package.json` 脚本在自动扫描时默认归类为 `task` 档且**默认关闭（`enabled: false`）**。
-- **零执行静态版本探测**：`inspect_toolchain` 对 `node_modules/.bin/*`（含 `tsc` → `typescript`、`biome` → `@biomejs/biome`、`playwright` → `@playwright/test` 以及 `pnpm` 布局）仅做受限的静态包版本读取，绝不执行项目内二进制文件。
-- **原生 SwiftUI 管理应用**：`Gemini Bridge Manager.app` 可视化管理已注册项目、预设任务开关、诊断信息和运行日志（支持多版本并存管理）。
-- **并存隔离安装**：安装至独立前缀目录，不覆盖已有版本，也不修改用户仓库文件。
+- **14 个核心工具 + 6 个可选 3D / DCC 工具**：
+  - **7 个只读工具**：`workspace_info`、`list_dir`、`find_files`、`grep_search`、`read_file`（支持文本、图片、PDF 文本提取与页图渲染）、`git_read`（支持 worktree 与子模块）、`check_session`
+  - **7 个写入与执行工具**：`edit_file`、`write_file`、`apply_patch`（Codex 补丁与统一差异）、`manage_files`、`rollback_change`、`run_command`（支持后台与 PTY）、`control_session`
+  - **6 个可选 3D / DCC 工具（按需启用 `dcc_3d` 模块）**：`inspect_3d_asset`、`render_3d_preview`、`compose_contact_sheet`、`dcc_sessions`、`dcc_live_action`、`dcc_live_exec`
+- **Aqua Daemon 隔离架构**：stdio 连接器仅负责协议收发和本机 RPC，实际执行由用户图形会话内的独立 Aqua LaunchAgent（`com.geminibridge.local.v110.daemon`）通过私有 Unix 套接字或原子文件队列完成；无远程 MCP、无联网认证或隧道。
+- **三级权限与跨重启持久化**：工作区支持 `read_only`、`read_write`、`workspace` 三档权限及限时降权（`--ttl-minutes`）；基于 APFS 卷 UUID（`ATTR_VOL_UUID`）与 `st_ino` 校验安装与快照身份，跨重启稳定。
+- **原子快照与回滚**：文件工具自动保存修改前快照（最多 200 条、500 MiB 配额），支持按文件局部回滚、区间回滚与系统/私有废纸篓安全降级。
+- **原生 SwiftUI 管理应用**：`Gemini Bridge Manager.app` 提供工作区权限管理、模块热开关、活跃会话与引擎监控、快照回滚、诊断信息以及菜单栏急停控制。
+- **并存隔离安装**：安装至 `~/.local/share/gemini-bridge-local-v1.1.0`，支持从 v0.9.0 / v1.0.0 只读导入工作区，不覆盖已有版本，也不修改客户端配置。
 
 ---
 
@@ -26,17 +27,18 @@
 ├── LICENSE                          # MIT 许可证（保留上游版权声明）
 ├── README.md                        # 项目说明（本文件）
 ├── .gitignore                       # Git 忽略规则
-├── src/                             # Bridge 核心源码、文档、示例与安装/打包脚本
+├── src/                             # Bridge 核心源码、DCC 伴侣、版本说明与安装脚本
 ├── manager-app/                     # 原生 SwiftUI 管理 App（macOS 14+, Apple Silicon）
 ├── skills/                          # 给 Gemini 任务模式使用的 Skill
-│   └── gemini-bridge-local-v081/
+│   └── gemini-bridge-local-v110/
 │       └── SKILL.md
-├── tests/                           # 端到端与回归测试套件（test_*_081.py）
+├── tests/                           # 7 层端到端验收与回归测试套件（test_*_110.py）
 ├── scripts/
-│   └── setup_v081_upgrade.py        # 可选的一键并存安装/项目登记脚本
+│   ├── setup_v110_upgrade.py        # 并存安装与旧版工作区导入脚本
+│   └── package_110.py               # 离线发行包构建脚本
 └── docs/
     ├── 技术设计与安全规范.md          # 本地 stdio MCP 设计与安全规范
-    └── v0.8.1-升级与使用指南.md      # v0.8.1 升级与使用指南
+    └── DELIVERY-1.1.0.md            # v1.1.0 交付与 7/7 自动验收报告
 ```
 
 ---
@@ -47,55 +49,65 @@
 
 - macOS 14+（Apple Silicon `arm64`）
 - Python 3.12 与 [`uv`](https://github.com/astral-sh/uv)
-- Xcode Command Line Tools（用于构建 `Gemini Bridge Manager.app`）
+- Xcode Command Line Tools（用于构建 `Gemini Bridge Manager.app` 及 PDF 辅助工具）
+- Blender / Unreal Engine（仅在使用可选 `dcc_3d` 模块时需要）
 
 ### 1. 安装 Bridge 到隔离目录
 
 ```bash
-python3 -IB src/scripts/install-local.py --prefix ~/.local/share/gemini-bridge-local-v0.8.1
+python3.12 -IB src/scripts/install-local.py --prefix ~/.local/share/gemini-bridge-local-v1.1.0
 ```
 
-如果使用发布包 ZIP（例如从 GitHub Releases 下载）：
+如果使用离线发布包 ZIP（例如从 GitHub Releases 下载）：
 
 ```bash
-shasum -a 256 -c gemini-bridge-local-v0.8.1-macos.zip.sha256
-unzip gemini-bridge-local-v0.8.1-macos.zip
-python3 -IB gemini-bridge-local-v0.8.1/scripts/install-local.py --prefix ~/.local/share/gemini-bridge-local-v0.8.1
+shasum -a 256 -c SHA256SUMS
+unzip gemini-bridge-local-v1.1.0-macos.zip
+python3.12 -IB scripts/install-local.py --offline --prefix ~/.local/share/gemini-bridge-local-v1.1.0
 ```
 
-也可以使用可选辅助脚本（支持 `--project NAME=PATH`、`--default-project`、`--prefix`、`--apps-dir`、`--skip-app`）：
+### 2. 初始化工作区并启动 Aqua Daemon
 
 ```bash
-python3 scripts/setup_v081_upgrade.py --project my-project=/path/to/my-project --default-project my-project
+B="$HOME/.local/share/gemini-bridge-local-v1.1.0/bridge"
+"$B" workspace add /path/to/my-project --name my-project --access read_only --default
+"$B" enable
+"$B" daemon install
+"$B" daemon start
+"$B" doctor --json
 ```
 
-### 2. 构建并安装管理 App
+如需从 v1.0.0 或 v0.9.0 导入已有工作区配置：
+
+```bash
+"$B" import-v100 "$HOME/.local/share/gemini-bridge-local-v1.0.0" --json
+# 或从 v0.9.0 导入：
+"$B" import-v090 "$HOME/.local/share/gemini-bridge-local-v0.9.0" --json
+```
+
+按需启用 3D / DCC 模块（开启后工具数从 14 增至 20）：
+
+```bash
+"$B" module enable dcc_3d
+```
+
+### 3. 构建并安装管理 App
 
 ```bash
 /bin/bash manager-app/Scripts/build-mac.sh "$HOME/Applications/Gemini Bridge Manager.app"
 ```
 
-### 3. 配置 Gemini 桌面端 MCP 连接器
+### 4. 配置 Gemini 桌面端 MCP 连接器
 
 在 Gemini Mac → 设置 → 关联应用 / MCP 连接器中添加或编辑连接器：
 
 - **命令 (Command)**：将 `<your-username>` 替换为你的 macOS 用户名
   ```text
-  /Users/<your-username>/.local/share/gemini-bridge-local-v0.8.1/gemini
+  /Users/<your-username>/.local/share/gemini-bridge-local-v1.1.0/gemini
   ```
 - **参数 (Args)**：留空
 
-配合任务模式使用时，可将 [skills/gemini-bridge-local-v081/SKILL.md](skills/gemini-bridge-local-v081/SKILL.md) 配置到 Gemini Skill 中。
-
-### 4. Owner CLI 常用命令
-
-```bash
-B="$HOME/.local/share/gemini-bridge-local-v0.8.1/bridge"
-"$B" toolchain --json
-"$B" add /path/to/my-project --name my-project --edit --scan-tasks --default
-"$B" task scan my-project --apply
-"$B" enable
-```
+配合任务模式使用时，可将 [skills/gemini-bridge-local-v110/SKILL.md](skills/gemini-bridge-local-v110/SKILL.md) 配置到 Gemini Skill 中。
 
 ---
 
@@ -107,28 +119,27 @@ B="$HOME/.local/share/gemini-bridge-local-v0.8.1/bridge"
 /bin/bash manager-app/Scripts/test-manager.sh
 ```
 
-### Python 端到端与回归测试
+### Python 自动化验收测试
 
-在已安装 `mcp` 依赖的 Python 3.12 环境中运行：
+在已安装 `mcp` 依赖的 Python 3.12 环境中运行各层测试：
 
 ```bash
-python3 -m unittest tests/test_toolchain_gateway_081.py
-python3 -m unittest tests/test_static_diagnostics_081.py
-python3 -m unittest tests/test_personal_tasks_081.py
-python3 -m unittest tests/test_personal_edit_081.py
-python3 -m unittest tests/test_manager_cli_081.py
+python3.12 -m unittest tests/test_core_read_110.py
+python3.12 -m unittest tests/test_edit_snapshot_110.py
+python3.12 -m unittest tests/test_daemon_sessions_110.py
+python3.12 -m unittest tests/test_mcp_wire_110.py
 ```
 
 ---
 
 ## 安全设计要点
 
-- **隔离环境与敏感信息脱敏**：执行预设任务时清理高危/凭证类环境变量（如 `OPENAI_API_KEY`、`GEMINI_API_KEY`、`AWS_SECRET_ACCESS_KEY`、`DYLD_INSERT_LIBRARIES` 等），并对日志与输出中的主目录路径及疑似 Secret 进行脱敏。
-- **头尾保留截断**：超长命令输出默认保留前 40% + 后 60%，并支持 `tail_lines` 快速定位末尾失败摘要。
-- **路径越界与符号链接防护**：严格校验 `target_path` 为项目内相对路径；静态版本探测使用受限的 `O_NOFOLLOW` 检查。
-- **宿主沙箱说明**：Gemini Mac 会将本地 stdio MCP 服务运行在 macOS Seatbelt 沙箱中（Bridge 本身不调用 `sandbox-exec`），极少数需要嵌套 `sandbox-exec` 或查看宿主机进程表的用例需在宿主终端执行。
+- **权限分级与急停控制**：`read_only` 仅允许读取，`read_write` 增加文件编辑与回滚，`workspace` 允许宿主命令与编辑器热连；支持随时 `bridge pause` 暂停写入和执行，以及 `bridge session kill-all` 终止所有终端进程组。
+- **敏感文件与符号链接防护**：严格校验工作区根目录身份（APFS 卷 UUID + `st_ino`）、路径越界、符号链接、敏感凭据文件与 Git 内部写保护；仅对 `.env.example` 等模板文件精确放行。
+- **回环通道与代理隔离**：编辑器伴侣仅绑定 `127.0.0.1` 并带令牌认证；网络代理默认关闭，配置保存于 `0600` 权限的私有状态文件并对输出脱敏。
+- **风险提示**：授予 `workspace` 权限后的宿主命令与编辑器脚本以当前用户权限运行，请仅对可信项目开放执行权限并保留客户端确认机制。
 
-更多安全规范详见 [docs/技术设计与安全规范.md](docs/技术设计与安全规范.md)。
+更多设计细节见 [docs/技术设计与安全规范.md](docs/技术设计与安全规范.md) 与 [src/docs/RELEASE-1.1.0.md](src/docs/RELEASE-1.1.0.md)。
 
 ---
 

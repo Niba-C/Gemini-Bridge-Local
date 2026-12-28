@@ -4,8 +4,13 @@ from pathlib import Path, PurePosixPath
 import re
 
 
+SAFE_TEMPLATE_EXACT_NAMES = frozenset({".env.example", ".env.sample", ".env.template",
+                                       ".env.dist", ".env.schema"})
+
 SENSITIVE_EXACT_NAMES = frozenset({
     ".env",
+    "cookies", "cookies.sqlite", "cookies.binarycookies", "login data", "login data for account",
+    "logins.json", "key4.db", ".git-credentials", ".gitconfig", ".authinfo",
     ".envrc",
     ".npmrc",
     ".pypirc",
@@ -26,6 +31,7 @@ SENSITIVE_DIR_NAMES = frozenset({
     ".ssh",
     ".gnupg",
     ".aws",
+    ".azure", ".gemini-bridge-personal", "keychains",
     ".kube",
 })
 
@@ -102,7 +108,7 @@ def is_sensitive_component(lowered_part: str) -> bool:
     return (
         lowered_part in SENSITIVE_DIR_NAMES
         or lowered_part in SENSITIVE_EXACT_NAMES
-        or _SENSITIVE_LEAF_RE.match(lowered_part) is not None
+        or (lowered_part not in SAFE_TEMPLATE_EXACT_NAMES and _SENSITIVE_LEAF_RE.match(lowered_part) is not None)
     )
 
 
@@ -121,6 +127,8 @@ def is_sensitive_relpath(rel_path: str | Path) -> tuple[bool, str | None]:
             if joined == subpath or joined.endswith("/" + subpath):
                 return True, f"Access to sensitive config {subpath!r} is blocked."
     leaf = lowered_parts[-1]
+    if leaf in SAFE_TEMPLATE_EXACT_NAMES:
+        return False, None
     if leaf in SENSITIVE_EXACT_NAMES:
         return True, f"Access to sensitive file {parts[-1]!r} is blocked."
     if _SENSITIVE_LEAF_RE.match(leaf) is not None:

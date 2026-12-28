@@ -9,6 +9,7 @@ public struct BridgeInstallation: Identifiable, Hashable, Sendable {
     public let version: String
     public let prefixURL: URL
 
+    public var isCurrent: Bool { version == "1.1.0" }
     public var bridgeURL: URL { prefixURL.appendingPathComponent("bridge") }
     public var geminiURL: URL { prefixURL.appendingPathComponent("gemini") }
 
@@ -42,8 +43,7 @@ public enum BridgePrefixDiscovery {
             let name = entry.lastPathComponent
             guard name.hasPrefix(prefixName) else { continue }
             let version = String(name.dropFirst(prefixName.count))
-            // Manager GUI requires CLI additions introduced in v0.7.0
-            guard compareVersions(version, "0.7.0") != .orderedAscending else { continue }
+            guard ["1.1.0", "1.0.0", "0.9.0", "0.8.1"].contains(version) else { continue }
             guard isTrustedDir(entry.path, uid: myUID) else { continue }
             let markerPath = entry.appendingPathComponent(".local-rc").path
             let bridgePath = entry.appendingPathComponent("bridge").path
@@ -98,485 +98,392 @@ public enum BridgePrefixDiscovery {
     }
 }
 
-// MARK: - Command Line Splitter (No Shell)
+enum BridgeJSON {
+    static func decode<T: Decodable>(_ type: T.Type, _ data: Data) throws -> T {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(type, from: data)
+    }
 
-public enum CommandLineSplitError: Error, LocalizedError, Equatable {
-    case unclosedQuote
-    case trailingEscape
-    case emptyCommand
+    static func pretty(_ data: Data) -> String {
+        guard let json = try? JSONSerialization.jsonObject(with: data),
+              let text = try? JSONSerialization.data(withJSONObject: json, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+        else { return String(decoding: data, as: UTF8.self) }
+        return String(decoding: text, as: UTF8.self)
+    }
+}
 
-    public var errorDescription: String? {
+enum WorkspaceAccess: String, Codable, CaseIterable, Sendable, Identifiable {
+    case readOnly = "read_only"
+    case readWrite = "read_write"
+    case workspace
+    var id: String { rawValue }
+    var title: String { self == .workspace ? "读写与执行" : self == .readWrite ? "仅读写" : "只读" }
+}
+
+struct Engine: Decodable, Sendable {
+    let kind: String
+    let names: [String]
+
+    private enum Keys: String, CodingKey { case kind, details }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: Keys.self)
+        kind = try container.decode(String.self, forKey: .kind)
+        let map = try container.nestedContainer(keyedBy: EngineKey.self, forKey: .details)
+        let labels = ["unreal": "Unreal", "blender": "Blender", "unity": "Unity", "godot": "Godot",
+                      "node": "Node", "cmake": "CMake", "python": "Python"]
+        names = map.allKeys.compactMap { key in
+            if (try? map.decode(Bool.self, forKey: key)) == false { return nil }
+            return labels[key.stringValue]
+        }.sorted()
+    }
+
+    private struct EngineKey: CodingKey {
+        var stringValue: String
+        init?(stringValue: String) { self.stringValue = stringValue }
+        var intValue: Int? { nil }
+        init?(intValue: Int) { nil }
+    }
+}
+
+struct WorkspaceEntry: Identifiable, Decodable, Sendable {
+    let name: String
+    let root: String
+    let access: WorkspaceAccess
+    let label: String?
+    let expiresAt: TimeInterval?
+    let revertAccess: WorkspaceAccess?
+    var title: String { label?.isEmpty == false ? label ?? name : name }
+    let rootIdentity: String?
+    let isDefault: Bool?
+    let available: Bool?
+    let engine: Engine?
+    var id: String { name }
+}
+
+struct WorkspaceList: Decodable, Sendable {
+    let workspaces: [WorkspaceEntry]
+    let `default`: String?
+}
+
+struct ModuleStatus: Decodable, Sendable {
+    let core: Bool
+    let dcc3D: Bool
+}
+
+struct ModuleReport: Decodable, Sendable {
+    let modules: ModuleStatus
+    let reconnect: Bool?
+}
+
+struct PauseState: Decodable, Sendable {
+    let paused: Bool
+    let updatedAt: TimeInterval?
+}
+
+struct DaemonStatus: Decodable, Sendable {
+    let alive: Bool
+    let pid: Int?
+    let version: String?
+    let transportAvailable: String?
+    let aquaSession: Bool?
+    let installed: Bool?
+    let label: String?
+    let activeJobs: Int?
+}
+
+struct SnapshotQuota: Decodable, Sendable {
+    let records: Int
+    let maxRecords: Int
+    let blobBytes: Int
+    let trashBytes: Int?
+    let totalBytes: Int?
+    let maxBlobBytes: Int
+    var usedBytes: Int { totalBytes ?? blobBytes }
+    var used: String { ByteCountFormatter.string(fromByteCount: Int64(usedBytes), countStyle: .binary) }
+}
+
+struct AccessSummary: Decodable, Equatable, Sendable {
+    let name: String
+    let access: WorkspaceAccess
+    let expiresAt: TimeInterval?
+}
+
+struct DoctorReport: Decodable, Sendable {
+    let workspaces: [AccessSummary]?
+    let version: String?
+    let localVersion: String?
+    let enabled: Bool
+    let ready: Bool
+    let daemon: DaemonStatus?
+    let paused: Bool?
+    let workspaceCount: Int?
+    let projects: Int?
+    let modules: ModuleStatus?
+    let activeSessions: Int?
+    let clientActivity: ClientActivity?
+    let networkEnvKeys: [String]?
+    let snapshotQuota: SnapshotQuota?
+    var displayVersion: String { version ?? localVersion ?? "—" }
+    var workspaceTotal: Int { workspaceCount ?? projects ?? 0 }
+}
+
+struct SnapshotSummary: Decodable, Identifiable, Sendable {
+    let snapshotId: String
+    let clientSessionId: String?
+    let createdAt: TimeInterval
+    let tool: String
+    let workspace: String
+    let workspaces: [String]?
+    var scope: [String] { workspaces ?? [workspace] }
+    var scopeText: String { scope.joined(separator: "、") }
+    let summary: String
+    let paths: [String]
+    let totalBlobBytes: Int
+    let rollbackOf: String?
+    let undoable: Bool
+    let snapshotWarning: String?
+    var id: String { snapshotId }
+    var timestamp: String { Date(timeIntervalSince1970: createdAt).formatted(date: .abbreviated, time: .standard) }
+    var bytes: String { ByteCountFormatter.string(fromByteCount: Int64(totalBlobBytes), countStyle: .binary) }
+}
+
+struct SnapshotList: Decodable, Sendable {
+    let snapshots: [SnapshotSummary]
+    let quota: SnapshotQuota
+}
+
+struct SnapshotDetail: Decodable, Sendable {
+    struct Entry: Decodable, Identifiable, Sendable {
+        let action: String
+        let path: String
+        let relPath: String
+        let workspace: String?
+        let sourceWorkspace: String?
+        var displayPath: String {
+            let prefix = workspace.map { $0 + " / " } ?? ""
+            if let from = sourceWorkspace, from != workspace {
+                return from + " → " + prefix + relPath
+            }
+            return prefix + relPath
+        }
+        let beforeSize: Int
+        let afterSize: Int
+        let beforeSha256: String?
+        let afterSha256: String?
+        let movedFrom: String?
+        let trashedPath: String?
+        let trashFallback: String?
+        let directory: Bool?
+        var id: String { path }
+        var title: String {
+            ["created":"新建", "deleted":"删除", "modified":"修改", "moved":"移动"][action] ?? action
+        }
+    }
+    let snapshotId: String
+    let entries: [Entry]
+    let rollbackOf: String?
+    let snapshotWarning: String?
+}
+
+struct AgentSessionSummary: Identifiable, Decodable, Sendable {
+    let sessionId: String
+    let workspace: String
+    let commandPreview: String
+    let status: String
+    let startedAt: TimeInterval
+    let durationSeconds: Double
+    let exitCode: Int?
+    let pty: Bool
+    let isDaemon: Bool
+    let pid: Int?
+    let output: String?
+    let truncated: Bool?
+    var id: String { sessionId }
+    var live: Bool { status == "running" }
+    var title: String {
+        ["running":"运行中", "succeeded":"成功", "failed":"失败", "cancelled":"已终止",
+         "interrupted":"已中断", "timed_out":"超时"][status] ?? status
+    }
+}
+
+struct AgentSessions: Decodable, Sendable {
+    let sessions: [AgentSessionSummary]
+}
+
+struct EditorSession: Identifiable, Decodable, Sendable {
+    let sessionId: String
+    let workspace: String
+    let dcc: String
+    let engineVersion: String?
+    let pid: Int
+    var id: String { sessionId }
+}
+
+struct EditorSessions: Decodable, Sendable {
+    let sessions: [EditorSession]
+}
+
+struct ClientConfigSnippet: Decodable, Sendable {
+    struct Server: Codable, Sendable {
+        let command: String
+        let args: [String]
+    }
+    struct Claude: Codable, Sendable {
+        let mcpServers: [String: Server]
+    }
+    let gemini: String
+    let claudeDesktop: Claude
+    var claudeJSON: String {
+        guard let data = try? JSONEncoder().encode(claudeDesktop) else { return "" }
+        return BridgeJSON.pretty(data)
+    }
+}
+
+struct ToolchainReport: Decodable, Sendable { let toolchains: [String: String?] }
+struct LogTail: Decodable, Sendable { let source: String; let lines: [String] }
+struct PluginResult: Decodable, Sendable { let path: String; let command: String? }
+struct RollbackResult: Decodable, Sendable { let snapshotId: String; let rollbackOf: String }
+struct CLIProblem: Decodable, Sendable { let error: String; let conflicts: [String]? }
+
+struct ClientActivity: Decodable, Sendable {
+    let lastSeenAt: TimeInterval?
+    let lastTool: String?
+    let recentCount: Int
+}
+struct ActivityEntry: Decodable, Identifiable, Sendable {
+    let time: TimeInterval
+    let tool: String
+    let workspace: String?
+    let target: String
+    let ok: Bool
+    let error: String?
+    let elapsedMs: Double
+    let clientSessionId: String
+    var id: String { "\(clientSessionId)-\(time)-\(tool)" }
+}
+struct ActivityReport: Decodable, Sendable {
+    let clientActivity: ClientActivity
+    let activity: [ActivityEntry]
+}
+struct NetworkReport: Decodable, Sendable {
+    let keys: [String]
+    let values: [String:String]
+}
+struct Companion: Decodable, Sendable {
+    let installed: Bool
+    let installedVersion: String?
+    let currentVersion: String
+    let needsUpgrade: Bool
+    let needsRepair: Bool?
+    let userScriptConflict: Bool
+    let path: String
+    let command: String?
+    let onlineSessions: [EditorSession]
+    var badge: String {
+        if userScriptConflict { return "用户脚本冲突" }
+        if needsRepair == true { return "缺少加载入口" }
+        guard let version = installedVersion else { return "未安装" }
+        return (needsUpgrade ? "待升级 v" : "已就绪 v") + version
+    }
+}
+struct CompanionReport: Decodable, Sendable {
+    struct Row: Decodable, Sendable, Identifiable {
+        let workspace: String
+        let access: WorkspaceAccess
+        let blender: Companion
+        let unreal: Companion
+        var id: String { workspace }
+    }
+    let workspaces: [Row]
+}
+struct SnapshotDiff: Decodable, Sendable {
+    struct File: Decodable, Sendable {
+        let relPath: String
+        let diff: String?
+        let kind: String
+        let truncated: Bool
+    }
+    let entries: [File]
+}
+struct RollbackPreview: Decodable, Sendable {
+    let snapshotCount: Int
+    let commandsInWindow: Int
+    let rolledBackSnapshots: [String]
+    let blocking: [String]
+}
+
+enum OwnerCommand: Sendable {
+    case activity, dccStatus, networkShow, networkClear, networkSet([String:String])
+    case label(String, String), rebind(String, String?), temporary(String, WorkspaceAccess, Int, WorkspaceAccess)
+    case importV100(String), launchBlender(String)
+    case diff(String, String), preview(String), range(String, String, Bool), single(String, String, Bool)
+    case input(String, String, Bool), output(String, Int)
+
+    var stdin: Data? {
+        if case let .networkSet(values) = self { return try? JSONEncoder().encode(values) }
+        return nil
+    }
+    case doctor, workspaces, modules, pauseStatus, clientConfig, toolchain, editors, snapshots, sessions
+    case enable(Bool), pause(Bool), dccModule(Bool), daemon(String)
+    case add(String, String?, WorkspaceAccess, Bool), remove(String), setDefault(String), access(String, WorkspaceAccess)
+    case snapshot(String), rollback(String, Bool), gc
+    case session(String), kill(String), killAll
+    case plugin(String, String, Bool), logs(String), importLegacy(String, Bool)
+
+    var arguments: [String] {
         switch self {
-        case .unclosedQuote:
-            return "命令中存在未闭合的引号（' 或 \"）。"
-        case .trailingEscape:
-            return "命令末尾存在未完成的反斜杠转义（\\）。"
-        case .emptyCommand:
-            return "请输入要登记的命令。"
+        case .activity: return ["activity", "--limit", "100"]
+        case .dccStatus: return ["dcc", "status"]
+        case .networkShow: return ["network-env", "show"]
+        case .networkClear: return ["network-env", "clear"]
+        case .networkSet: return ["network-env", "set", "--stdin-json"]
+        case let .label(name, label): return ["workspace", "set-label", name, "--", label]
+        case let .rebind(name, path): return ["workspace", "rebind", name] + (path.map { [$0] } ?? [])
+        case let .temporary(name, access, ttl, revert):
+            return ["workspace", "set-access", name, access.rawValue, "--ttl-minutes", String(ttl), "--revert-access", revert.rawValue]
+        case let .importV100(path): return ["import-v100", path]
+        case let .launchBlender(name): return ["dcc", "launch-blender", "--workspace", name]
+        case let .diff(id, path): return ["snapshot", "diff", id, "--path=" + path]
+        case .preview(let id): return ["snapshot", "preview", id]
+        case let .range(id, head, force):
+            return ["snapshot", "rollback", "--to-snapshot", id, "--expected-head", head] + (force ? ["--force"] : [])
+        case let .single(id, path, force):
+            return ["snapshot", "rollback", id, "--path=" + path] + (force ? ["--force"] : [])
+        case let .output(id, lines): return ["session", "show", id, "--tail", String(lines)]
+        case let .input(id, text, newline):
+            return ["session", "input", id] + (newline ? ["--newline"] : []) + ["--", text]
+        case .doctor: return ["doctor"]
+        case .workspaces: return ["workspace", "list", "--detail"]
+        case .modules: return ["module", "list"]
+        case .pauseStatus: return ["pause-status"]
+        case .clientConfig: return ["client-config"]
+        case .toolchain: return ["toolchain"]
+        case .editors: return ["dcc", "sessions"]
+        case .snapshots: return ["snapshot", "list", "--limit", "200"]
+        case .sessions: return ["session", "list", "--limit", "100"]
+        case .enable(let value): return [value ? "enable" : "disable"]
+        case .pause(let value): return [value ? "pause" : "resume"]
+        case .dccModule(let value): return ["module", value ? "enable" : "disable", "dcc_3d"]
+        case .daemon(let verb): return ["daemon", verb]
+        case let .add(path, name, access, useDefault):
+            return ["workspace", "add", path, "--access", access.rawValue]
+                + (name.map { ["--name", $0] } ?? []) + (useDefault ? ["--default"] : [])
+        case .remove(let name): return ["workspace", "remove", name]
+        case .setDefault(let name): return ["workspace", "set-default", name]
+        case let .access(name, value): return ["workspace", "set-access", name, value.rawValue]
+        case .snapshot(let id): return ["snapshot", "show", id]
+        case let .rollback(id, force): return ["snapshot", "rollback", id] + (force ? ["--force"] : [])
+        case .gc: return ["snapshot", "gc"]
+        case .session(let id): return ["session", "show", id, "--tail", "80"]
+        case .kill(let id): return ["session", "kill", id]
+        case .killAll: return ["session", "kill-all"]
+        case let .plugin(name, dcc, install):
+            return ["dcc", install ? "install-plugin" : "uninstall-plugin", "--workspace", name, "--dcc", dcc]
+        case .logs(let name): return ["logs", name, "--tail", "100"]
+        case let .importLegacy(path, dcc):
+            return ["import-v090", path] + (dcc ? ["--enable-dcc-3d"] : [])
         }
-    }
-}
-
-public enum CommandLineSplitter {
-    public static func split(_ input: String) throws -> [String] {
-        var args: [String] = []
-        var current = ""
-        var inToken = false
-        var quote: Character? = nil
-        var escaped = false
-
-        let chars = Array(input)
-        var idx = 0
-        while idx < chars.count {
-            let ch = chars[idx]
-            if escaped {
-                current.append(ch)
-                inToken = true
-                escaped = false
-                idx += 1
-                continue
-            }
-            if let q = quote {
-                // POSIX double-quote backslash only escapes ", \, $, `
-                if q == "\"" && ch == "\\" {
-                    if idx + 1 >= chars.count { throw CommandLineSplitError.trailingEscape }
-                    let nxt = chars[idx + 1]
-                    if nxt == "\"" || nxt == "\\" || nxt == "$" || nxt == "`" {
-                        current.append(nxt)
-                        idx += 2
-                        continue
-                    }
-                    current.append(ch)
-                    idx += 1
-                    continue
-                } else if ch == q {
-                    quote = nil
-                } else {
-                    current.append(ch)
-                }
-                idx += 1
-                continue
-            }
-            if ch == "\\" {
-                escaped = true
-                inToken = true
-                idx += 1
-                continue
-            }
-            if ch == "'" || ch == "\"" {
-                quote = ch
-                inToken = true
-                idx += 1
-                continue
-            }
-            if ch.isWhitespace {
-                if inToken {
-                    args.append(current)
-                    current = ""
-                    inToken = false
-                }
-                idx += 1
-                continue
-            }
-            current.append(ch)
-            inToken = true
-            idx += 1
-        }
-
-        if escaped { throw CommandLineSplitError.trailingEscape }
-        if quote != nil { throw CommandLineSplitError.unclosedQuote }
-        if inToken { args.append(current) }
-        if args.isEmpty { throw CommandLineSplitError.emptyCommand }
-        return args
-    }
-}
-
-// MARK: - Project Name Sanitizer
-
-public enum ProjectNameSanitizer {
-    public static func suggest(from folderURL: URL) -> String {
-        let raw = folderURL.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
-        var out = ""
-        var lastWasSep = false
-        for scalar in raw.unicodeScalars {
-            let v = scalar.value
-            let isASCIIAlnum = (v >= 48 && v <= 57) || (v >= 65 && v <= 90) || (v >= 97 && v <= 122)
-            if isASCIIAlnum {
-                out.append(Character(scalar))
-                lastWasSep = false
-            } else if scalar == "_" || scalar == "-" || scalar == " " || scalar == "." {
-                if !out.isEmpty && !lastWasSep {
-                    out.append(scalar == "-" ? "-" : "_")
-                    lastWasSep = true
-                }
-            }
-        }
-        let trimmed = out.trimmingCharacters(in: CharacterSet(charactersIn: "_-"))
-        let capped = String(trimmed.prefix(64))
-        return capped.isEmpty ? "local_project" : capped
-    }
-
-    public static func isValid(_ name: String) -> Bool {
-        guard let first = name.unicodeScalars.first, name.count <= 64 else { return false }
-        let fv = first.value
-        guard (fv >= 48 && fv <= 57) || (fv >= 65 && fv <= 90) || (fv >= 97 && fv <= 122) else {
-            return false
-        }
-        return name.unicodeScalars.allSatisfy { s in
-            let v = s.value
-            return (v >= 48 && v <= 57) || (v >= 65 && v <= 90) || (v >= 97 && v <= 122) || v == 95 || v == 45
-        }
-    }
-
-    public static func isValidTaskID(_ id: String) -> Bool {
-        guard let first = id.unicodeScalars.first, id.count <= 48 else { return false }
-        let fv = first.value
-        guard (fv >= 48 && fv <= 57) || (fv >= 97 && fv <= 122) else { return false }
-        return id.unicodeScalars.allSatisfy { s in
-            let v = s.value
-            return (v >= 48 && v <= 57) || (v >= 97 && v <= 122) || v == 95 || v == 45
-        }
-    }
-}
-
-// MARK: - Typed Bridge JSON Models
-
-public struct DoctorReport: Codable, Sendable, Equatable {
-    public let profile: String
-    public let localVersion: String
-    public let backend: String
-    public let mcp: String
-    public let enabled: Bool
-    public let projects: Int
-    public let tasks: Int
-    public let ready: Bool
-    public let lifecycle: String
-    public let editableProjects: [String]?
-    public let readOnlyProjects: [String]?
-
-    enum CodingKeys: String, CodingKey {
-        case profile, backend, mcp, enabled, projects, tasks, ready, lifecycle
-        case localVersion = "local_version"
-        case editableProjects = "editable_projects"
-        case readOnlyProjects = "read_only_projects"
-    }
-}
-
-public struct ProjectDetailEntry: Codable, Sendable, Equatable {
-    public let mode: String
-    public let editable: Bool
-    public let path: String
-    public let generation: String
-    public let tasksTotal: Int
-    public let tasksEnabled: Int
-
-    enum CodingKeys: String, CodingKey {
-        case mode, editable, path, generation
-        case tasksTotal = "tasks_total"
-        case tasksEnabled = "tasks_enabled"
-    }
-}
-
-public struct ProjectsDetailResponse: Codable, Sendable, Equatable {
-    public let defaultProject: String?
-    public let projects: [String: ProjectDetailEntry]
-
-    enum CodingKeys: String, CodingKey {
-        case defaultProject = "default"
-        case projects
-    }
-}
-
-public struct ProjectInfo: Identifiable, Sendable, Equatable {
-    public var id: String { name }
-    public let name: String
-    public let path: String
-    public let editable: Bool
-    public let isDefault: Bool
-    public let generation: String
-    public let tasksTotal: Int
-    public let tasksEnabled: Int
-}
-
-public struct ProjectMutationResponse: Codable, Sendable, Equatable {
-    public let status: String
-    public let project: String?
-    public let editable: Bool?
-    public let changed: Bool?
-    public let reason: String?
-    public let zhMessage: String?
-    public let disabledTasks: [String]?
-
-    enum CodingKeys: String, CodingKey {
-        case status, project, editable, changed, reason
-        case zhMessage = "zh_message"
-        case disabledTasks = "disabled_tasks"
-    }
-}
-
-public struct PresetTask: Codable, Identifiable, Sendable, Equatable {
-    public let id: String
-    public let title: String
-    public let description: String
-    public let argv: [String]
-    public let tier: String
-    public let riskLevel: String?
-    public let enabled: Bool
-    public let timeoutSeconds: Int?
-    public let targetPathMode: String?
-
-    enum CodingKeys: String, CodingKey {
-        case id, title, description, argv, tier, enabled
-        case riskLevel = "risk_level"
-        case timeoutSeconds = "timeout_seconds"
-        case targetPathMode = "target_path_mode"
-    }
-}
-
-public struct TaskListResponse: Codable, Sendable, Equatable {
-    public let status: String
-    public let projects: [String: [PresetTask]]
-}
-
-public struct ScannedRecommendation: Codable, Identifiable, Sendable, Equatable {
-    public let id: String
-    public let title: String
-    public let description: String
-    public let tier: String
-    public let riskLevel: String
-    public let commandSummary: String
-    public let argv: [String]?
-    public let targetPathMode: String?
-    public let timeoutSeconds: Int?
-    public let defaultEnabled: Bool?
-
-    enum CodingKeys: String, CodingKey {
-        case id, title, description, tier, argv
-        case riskLevel = "risk_level"
-        case commandSummary = "command_summary"
-        case targetPathMode = "target_path_mode"
-        case timeoutSeconds = "timeout_seconds"
-        case defaultEnabled = "default_enabled"
-    }
-}
-
-public struct ScannedSkipped: Codable, Identifiable, Sendable, Equatable {
-    public var id: String { "\(taskID)-\(command)" }
-    public let taskID: String
-    public let command: String
-    public let reason: String
-
-    enum CodingKeys: String, CodingKey {
-        case taskID = "id"
-        case command, reason
-    }
-}
-
-public struct TaskScanResponse: Codable, Sendable, Equatable {
-    public let status: String
-    public let project: String?
-    public let detectedStacks: [String]?
-    public let recommended: [ScannedRecommendation]?
-    public let skipped: [ScannedSkipped]?
-    public let added: [String]?
-    public let addedEnabled: [String]?
-    public let addedDisabled: [String]?
-    public let skippedExisting: [String]?
-
-    enum CodingKeys: String, CodingKey {
-        case status, project, recommended, skipped, added
-        case detectedStacks = "detected_stacks"
-        case addedEnabled = "added_enabled"
-        case addedDisabled = "added_disabled"
-        case skippedExisting = "skipped_existing"
-    }
-}
-
-public struct TaskMutationResponse: Codable, Sendable, Equatable {
-    public let status: String
-    public let reason: String?
-    public let riskLevel: String?
-    public let tier: String?
-    public let zhMessage: String?
-
-    enum CodingKeys: String, CodingKey {
-        case status, reason, tier
-        case riskLevel = "risk_level"
-        case zhMessage = "zh_message"
-    }
-}
-
-public struct DiagnosticSummary: Codable, Sendable, Equatable {
-    public let errors: Int
-    public let warnings: Int
-    public let info: Int
-    public let total: Int
-}
-
-public struct VerificationBoundary: Codable, Sendable, Equatable {
-    public let scope: String
-    public let staticCheckStatus: String
-    public let runtimeVerified: Bool
-    public let functionalTestsVerified: Bool
-    public let note: String
-
-    enum CodingKeys: String, CodingKey {
-        case scope, note
-        case staticCheckStatus = "static_check_status"
-        case runtimeVerified = "runtime_verified"
-        case functionalTestsVerified = "functional_tests_verified"
-    }
-}
-
-public struct DiagnosticFinding: Codable, Identifiable, Sendable, Equatable {
-    public var id: String { "\(category)|\(code)|\(path)|\(line ?? 0)|\(column ?? 0)|\(detail ?? "")" }
-    public let category: String
-    public let severity: String
-    public let code: String
-    public let path: String
-    public let line: Int?
-    public let column: Int?
-    public let detail: String?
-}
-
-public struct DiagnosticTestReport: Codable, Identifiable, Sendable, Equatable {
-    public var id: String { path }
-    public let path: String
-    public let format: String
-    public let total: Int
-    public let passed: Int
-    public let failed: Int
-    public let errors: Int
-    public let skipped: Int
-    public let failedCases: [String]?
-
-    enum CodingKeys: String, CodingKey {
-        case path, format, total, passed, failed, errors, skipped
-        case failedCases = "failed_cases"
-    }
-}
-
-public struct DiagnoseReport: Codable, Sendable, Equatable {
-    public let project: String
-    public let categoriesChecked: [String]
-    public let filesChecked: Int
-    public let summary: DiagnosticSummary
-    public let verificationBoundary: VerificationBoundary
-    public let findings: [DiagnosticFinding]
-    public let findingsTruncated: Bool
-    public let testReports: [DiagnosticTestReport]
-
-    enum CodingKeys: String, CodingKey {
-        case project, summary, findings
-        case categoriesChecked = "categories_checked"
-        case filesChecked = "files_checked"
-        case verificationBoundary = "verification_boundary"
-        case findingsTruncated = "findings_truncated"
-        case testReports = "test_reports"
-    }
-}
-
-public struct ChangePlanSummary: Codable, Identifiable, Sendable, Equatable {
-    public var id: String { planID }
-    public let planID: String
-    public let planState: String
-    public let stepCount: Int
-    public let verifiedCount: Int
-
-    enum CodingKeys: String, CodingKey {
-        case planID = "plan_id"
-        case planState = "plan_state"
-        case stepCount = "step_count"
-        case verifiedCount = "verified_count"
-    }
-}
-
-public struct HistoryListResponse: Codable, Sendable, Equatable {
-    public let status: String
-    public let project: String?
-    public let reason: String?
-    public let plans: [ChangePlanSummary]?
-}
-
-public struct HistoryStepItem: Codable, Identifiable, Sendable, Equatable {
-    public var id: Int { index }
-    public let index: Int
-    public let kind: String?
-    public let path: String?
-    public let status: String?
-    public let stage: String?
-}
-
-public struct HistoryShowResponse: Codable, Sendable, Equatable {
-    public let status: String
-    public let project: String?
-    public let planID: String?
-    public let planState: String?
-    public let reason: String?
-    public let items: [HistoryStepItem]?
-
-    enum CodingKeys: String, CodingKey {
-        case status, project, reason, items
-        case planID = "plan_id"
-        case planState = "plan_state"
-    }
-}
-
-public struct RestorePreviewResponse: Codable, Sendable, Equatable {
-    public let status: String
-    public let project: String?
-    public let planID: String?
-    public let index: Int?
-    public let path: String?
-    public let readOnly: Bool?
-    public let diff: String?
-    public let reason: String?
-
-    enum CodingKeys: String, CodingKey {
-        case status, project, index, path, diff, reason
-        case planID = "plan_id"
-        case readOnly = "read_only"
-    }
-}
-
-public struct LogsResponse: Codable, Sendable, Equatable {
-    public let status: String
-    public let lines: [String]
-    public let zhMessage: String?
-
-    enum CodingKeys: String, CodingKey {
-        case status, lines
-        case zhMessage = "zh_message"
-    }
-}
-
-public struct ToolchainRuntime: Codable, Identifiable, Sendable, Equatable {
-    public var id: String { "\(name)-\(path)" }
-    public let name: String
-    public let available: Bool
-    public let version: String?
-    public let path: String
-    public let source: String
-}
-
-public struct ToolchainPackageManager: Codable, Sendable, Equatable {
-    public let detected: String?
-    public let lockfiles: [String]
-}
-
-public struct ToolchainReport: Codable, Sendable, Equatable {
-    public let status: String
-    public let project: String?
-    public let editable: Bool?
-    public let discoveredBinDirs: [String]
-    public let runtimes: [ToolchainRuntime]
-    public let detectedStacks: [String]?
-    public let packageManager: ToolchainPackageManager?
-
-    enum CodingKeys: String, CodingKey {
-        case status, project, editable, runtimes
-        case discoveredBinDirs = "discovered_bin_dirs"
-        case detectedStacks = "detected_stacks"
-        case packageManager = "package_manager"
     }
 }

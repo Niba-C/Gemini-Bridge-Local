@@ -1,4 +1,5 @@
 """Per-invocation local game/test environment; these are trusted project programs, not a sandbox."""
+import json
 import logging
 import os
 import re
@@ -280,6 +281,7 @@ def discover_macos_dev_bin_dirs(home: Path | None = None) -> tuple[str, ...]:
             candidates.append(fnm_bin)
 
     for rel in (
+        ".pyenv/shims", ".rbenv/shims", "Library/pnpm",
         ".volta/bin",
         ".local/share/mise/shims",
         ".asdf/shims",
@@ -326,7 +328,11 @@ def is_blocked_env_key(key: str) -> bool:
     upper = key.upper()
     if upper in BLOCKED_ENV_EXACT or any(upper.startswith(prefix) for prefix in BLOCKED_ENV_PREFIXES):
         return True
-    return any(marker in upper for marker in BLOCKED_ENV_SUBSTRINGS)
+    words = set(upper.split("_"))
+    if upper in {"DISABLE_AUTH", "SKIP_AUTH"}:
+        return False
+    return bool(words.intersection(BLOCKED_ENV_SUBSTRINGS) or
+                words.intersection({"AUTHORIZATION","CREDENTIALS","APIKEY","ACCESSTOKEN","PRIVATEKEY"}))
 
 
 def macos_stdio_env(
@@ -370,9 +376,6 @@ def resolve_executable(executable: str, env: dict[str, str] | None = None) -> st
 
 
 def desktop_env():
-    if os.name == "nt":
-        from .windows_jobs import environment
-        return environment()
     # Choose what a child needs, rather than trying to enumerate service secrets.
     env = {k: os.environ[k] for k in ("HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE",
            "DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "PULSE_SERVER") if k in os.environ}
@@ -951,3 +954,348 @@ class LocalRun:
                         self.display.wait(timeout=2)
             shutil.rmtree(self.dir)
             self._closed = True
+
+
+def _game_metadata(path, *, plist=False):
+    """Bounded data-only discovery. Never import a project's modules or executables."""
+    import json
+    import plistlib
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 2**20:
+            return {}
+        raw = path.read_bytes()
+        data = plistlib.loads(raw) if plist else json.loads(raw.decode("utf-8-sig"))
+        return data if isinstance(data, dict) else {}
+    except (ValueError, OSError, plistlib.InvalidFileException, RecursionError, TypeError):
+        return {}
+
+
+def _safe_glob(base: Path, pattern: str) -> list[Path]:
+    try:
+        return sorted(base.glob(pattern))
+    except OSError:
+        return []
+
+
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _safe_is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def discover_game_toolchains(project_root=None):
+    home = macos_real_home()
+    found = {key: [] for key in ("blender", "unreal", "xcode", "toolchains", "godot", "unity", "native")}
+    for base in (Path("/Applications"), home / "Applications"):
+        for name in ("Blender", "Godot", "Xcode"):
+            for app in sorted(_safe_glob(base, name + "*.app"), reverse=True):
+                info = _game_metadata(app / "Contents/Info.plist", plist=True)
+                exe = app / "Contents/MacOS" / name
+                if _safe_is_file(exe):
+                    found[name.lower()].append(dict(path=str(exe), version=info.get("CFBundleShortVersionString")))
+        for app in _safe_glob(base / "Unity/Hub/Editor", "*/Unity.app"):
+            exe = app / "Contents/MacOS/Unity"
+            if _safe_is_file(exe):
+                found["unity"].append(dict(path=str(exe), version=app.parent.name))
+    chains = set()
+    for base in (Path("/Library/Developer"), home / "Library/Developer"):
+        chains.update(_safe_glob(base / "Toolchains", "*.xctoolchain"))
+    for xcode in found["xcode"]:
+        chains.update(_safe_glob(Path(xcode["path"]).parents[1] / "Developer/Toolchains", "*.xctoolchain"))
+    # Recent Xcode releases mount optional Metal toolchains as cryptex assets.
+    chains.update(_safe_glob(Path("/private/var/run/com.apple.security.cryptexd/mnt"), "*MetalToolchain*/Metal.xctoolchain"))
+    for root in sorted(chains):
+        info = _game_metadata(root / "Info.plist", plist=True) or _game_metadata(root / "ToolchainInfo.plist", plist=True)
+        identifier = str(info.get("Identifier", root.stem))
+        metal = "metal" in identifier.casefold() or root.stem == "Metal"
+        found["toolchains"].append(dict(path=str(root), identifier=identifier,
+            name="MetalToolchain" if metal else root.stem,
+            version=info.get("ShortVersionString", info.get("CFBundleShortVersionString")),
+            metal=str(root / "usr/bin/metal") if _safe_is_file(root / "usr/bin/metal") else None))
+    roots = set(_safe_glob(Path("/Users/Shared/Epic Games"), "UE_*"))
+    if os.environ.get("UE_ROOT", "").startswith("/"):
+        roots.add(Path(os.environ["UE_ROOT"]))
+    for root in sorted(roots, reverse=True):
+        base = root / "Engine"
+        version = _game_metadata(base / "Build/Build.version")
+        if not _safe_is_dir(base):
+            continue
+        entry = {"path": str(root), "version": ".".join(str(version.get(k, 0)) for k in
+                 ("MajorVersion", "MinorVersion", "PatchVersion")) if version else None}
+        for key, file in {"editor": "Binaries/Mac/UnrealEditor.app/Contents/MacOS/UnrealEditor",
+                          "editor_cmd": "Binaries/Mac/UnrealEditor-Cmd",
+                          "build": "Build/BatchFiles/Mac/Build.sh", "uat": "Build/BatchFiles/RunUAT.sh"}.items():
+            if _safe_is_file(base / file):
+                entry[key] = str(base / file)
+        found["unreal"].append(entry)
+    trusted = build_macos_path(home, base_path="/usr/bin:/bin:/usr/sbin:/sbin")
+    for name in ("clang++", "cmake", "ninja", "make", "swift", "swiftc", "ccache"):
+        try:
+            exe = shutil.which(name, path=trusted)
+        except OSError:
+            exe = None
+        found["native"].append(dict(name=name, path=exe, version=None))
+    return found
+
+
+ALWAYS_PRUNE = frozenset({".git","node_modules","__pycache__",".venv",".cache",".tox",
+                          ".pytest_cache",".mypy_cache",".swiftpm",".build",".godot",".import",
+                          "deriveddatacache","intermediate","saved"})
+CONDITIONAL_PRUNE = frozenset({"dist","build","vendor","target","binaries","library","temp","obj","logs"})
+
+
+def checked_gitdir(repo):
+    """Accept local worktrees and submodules only with real metadata directories."""
+    from .sensitive_files import is_sensitive_relpath
+    path = repo/".git"
+    try:
+        st = path.lstat()
+        if stat.S_ISDIR(st.st_mode):
+            return path
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or not 0 < st.st_size <= 4096:
+            return None
+        match = re.fullmatch(r"gitdir: ([^\r\n\x00]+)\r?\n?", path.read_text())
+        if not match:
+            return None
+        gitdir = (repo/match[1]).resolve(strict=True)
+        def valid(folder):
+            safe = "/".join(part for part in folder.parts if part.casefold() != ".git")
+            return (folder.is_dir() and not is_sensitive_relpath(safe)[0] and
+                    not any(part.startswith("gemini-bridge-local-v") for part in folder.parts) and
+                    not (folder/"HEAD").is_symlink() and (folder/"HEAD").is_file())
+        if not valid(gitdir):
+            return None
+        common = gitdir/"commondir"
+        if os.path.lexists(common):
+            st = common.lstat()
+            if (not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or st.st_size>4096 or
+                    not valid((gitdir/common.read_text().strip()).resolve(strict=True))):
+                return None
+        return gitdir
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def git_command(repo):
+    env = dict(PATH="/usr/bin:/bin:/usr/sbin:/sbin", LANG="C", GIT_OPTIONAL_LOCKS="0",
+               GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="", GIT_NO_LAZY_FETCH="1",
+               GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+               GIT_CEILING_DIRECTORIES=str(repo.parent))
+    cmd = ["/usr/bin/git", "--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false",
+           "-c", "core.hooksPath=/dev/null", "-c", "core.excludesFile=/dev/null",
+           "-c", "color.ui=false", "-c", "core.quotePath=false", "-c", "log.showSignature=false",
+           "-c", "submodule.recurse=false", "-c", "core.worktree="+str(repo)]
+    return cmd, env
+
+
+def safe_git_config(cmd, env, root):
+    # A repository can define filters that Git launches during ordinary
+    # working-tree reads. Fail closed before doing any such work.
+    filters = subprocess.run(cmd+["config","--get-regexp",r"^filter\..*\.(clean|process)$"],
+                             cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, timeout=2)
+    return filters.returncode == 1
+
+
+def environment(root):
+    data = dict(package_managers=[],python_envs=[],manifests=[],npm_scripts=[],git=None)
+    if root is None:
+        return data
+    def regular(name):
+        try:
+            st = (root/name).lstat()
+            return stat.S_ISREG(st.st_mode) and st.st_nlink == 1
+        except OSError:
+            return False
+    data["package_managers"] = [f for f in ("uv.lock","poetry.lock","pnpm-lock.yaml","bun.lock",
+                                             "bun.lockb","yarn.lock","package-lock.json") if regular(f)]
+    data["manifests"] = [f for f in ("Cargo.toml","Package.swift","CMakePresets.json","pyproject.toml",
+                                      "package.json","Makefile") if regular(f)]
+    for name in (".venv","venv","conda-meta"):
+        d = root/name
+        if not d.is_symlink() and d.is_dir():
+            interp = (root if name=="conda-meta" else d)/"bin/python"
+            data["python_envs"].append(dict(path=name, interpreter=str(interp.relative_to(root))
+                                             if interp.is_file() else None))
+    try:
+        if "package.json" in data["manifests"]:
+            from .platform_files import open_project_file_read
+            with open_project_file_read(root,"package.json") as (stream,_,st):
+                if st.st_size<=256<<10:
+                    scripts=json.loads(stream.read(1+(256<<10))).get("scripts")
+                    if isinstance(scripts,dict):
+                        data["npm_scripts"] = list(scripts)[:64]
+    except (OSError, ValueError, AttributeError, RecursionError):
+        pass
+    if checked_gitdir(root):
+        cmd,env = git_command(root)
+        try:
+            # Refuse to trigger project-defined clean/process filters while probing.
+            with tempfile.TemporaryFile() as out:
+                if safe_git_config(cmd, env, root):
+                    res=subprocess.run(cmd+["status","--porcelain=v1","--ignore-submodules=all"],
+                                       cwd=root,env=env,stdout=out,stderr=subprocess.DEVNULL,timeout=2)
+                    if not res.returncode and out.tell()<=4<<20:
+                        out.seek(0)
+                        data["git"]=dict(dirty_count=sum(1 for _ in out))
+        except (OSError,subprocess.TimeoutExpired):
+            pass
+    return data
+
+
+def detect_project_engine(project_root):
+    PRUNE = ALWAYS_PRUNE | CONDITIONAL_PRUNE
+    details = {}
+    kinds = []
+    if project_root is not None:
+        dirs = [(project_root, 0)]
+        for base, depth in dirs:
+            try:
+                with os.scandir(base) as entries:
+                    for e in entries:
+                        if e.name.startswith(".") or e.name.casefold() in PRUNE or e.is_symlink():
+                            continue
+                        p = Path(e.path)
+                        if e.is_dir(follow_symlinks=False):
+                            if depth < 3 and len(dirs) < 512:
+                                dirs.append((p, depth + 1))
+                            if p.relative_to(project_root).as_posix() == "Tools/Blender":
+                                details["blender"] = True
+                        elif e.is_file(follow_symlinks=False):
+                            if e.name.endswith(".uproject") and len(details.get("unreal", [])) < 32:
+                                doc = _game_metadata(p)
+                                def names(key):
+                                    values = doc.get(key, [])
+                                    return [v["Name"] for v in values[:256] if isinstance(v, dict)
+                                            and isinstance(v.get("Name"), str)] if isinstance(values, list) else []
+                                details.setdefault("unreal", []).append({
+                                    "path": str(p.relative_to(project_root)),
+                                    "EngineAssociation": doc.get("EngineAssociation"),
+                                    "Modules": names("Modules"), "Plugins": names("Plugins")})
+                            elif depth == 0 and e.name == "CMakeLists.txt":
+                                details["cmake"] = True
+                            elif e.name == "project.godot":
+                                details["godot"] = True
+                            elif (base.name == "ProjectSettings" and e.name == "ProjectVersion.txt"
+                                  and "unity" not in details):
+                                with p.open(errors="replace") as f:
+                                    match = re.search(r"m_EditorVersion:\s*(\S+)", f.read(8192))
+                                details["unity"] = {"m_EditorVersion": match[1] if match else None}
+                            elif e.name == "package.json":
+                                details["node"] = True
+                            elif e.name in ("pyproject.toml", "requirements.txt", "setup.py"):
+                                details["python"] = True
+                            elif p.suffix.lower() == ".blend":
+                                details["blender"] = True
+            except OSError:
+                continue
+        kinds = list(details)
+    details.setdefault("blender", False)
+    return {"kind": "multi" if len(kinds) > 1 else next(iter(kinds), "unknown"), "details": details, "environment": environment(project_root)}
+
+
+def valid_host_key(key):
+    return (isinstance(key, str) and bool(re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", key))
+            and not is_blocked_env_key(key))
+
+
+def build_host_dev_env(project_root, extra_env, allowed_env_vars):
+    home = macos_real_home()
+    games = discover_game_toolchains(project_root)
+    bins = [str(Path(item["path"]).parent) for name in ("blender", "unity", "godot") for item in games[name]]
+    bins.extend(str(Path(item["editor_cmd"]).parent) for item in games["unreal"] if "editor_cmd" in item)
+    env = {k: os.environ[k] for k in ("USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "TERM") if k in os.environ}
+    env.update(HOME=str(home), PATH=build_macos_path(home, base_path=os.pathsep.join(
+        ["/usr/bin", "/bin", "/usr/sbin", "/sbin", *bins])))
+    env.setdefault("USER", pwd.getpwuid(os.getuid()).pw_name)
+    env.setdefault("LOGNAME", env["USER"])
+    env.setdefault("TMPDIR", tempfile.gettempdir())
+    env.setdefault("LANG", "en_US.UTF-8")
+    env.setdefault("LC_ALL", env["LANG"])
+    env.setdefault("TERM", "dumb")
+    allowed = {k for k in allowed_env_vars if valid_host_key(k)}
+    for k, v in {**{k: os.environ[k] for k in allowed if k in os.environ}, **(extra_env or {})}.items():
+        if (not valid_host_key(k) or k not in allowed or not isinstance(v, str)
+                or "\0" in v or len(v.encode()) > 4096):
+            raise ValueError("environment_variable_rejected")
+        env[k] = v
+    return env
+
+
+PROXY_KEYS = frozenset(k for name in ("HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","NO_PROXY")
+                       for k in (name,name.lower()))
+
+
+def redact_proxy(text):
+    return re.sub(r"(?i)([a-z][a-z0-9+.-]*://)[^\s/@]+@", r"\1***@", text)
+
+
+def validate_proxy(data):
+    if not isinstance(data, dict) or any(
+        k not in PROXY_KEYS or not isinstance(v, str) or len(v.encode())>2048 or
+        re.search(r"[\x00-\x1f\x7f-\x9f]", v) for k,v in data.items()):
+        raise ValueError("invalid_network_env")
+    return data
+
+
+def network_env(state):
+    from .local_agent_state import require_private
+    from .local_host_policy import read
+    path = state/"network-env.json"
+    try:
+        require_private(path)
+        return validate_proxy(read(path, 128 << 10))
+    except FileNotFoundError:
+        return {}
+
+
+def build_agent_env(extra_env=None, *, state=None):
+    """Preserve developer toolchains without copying provider credentials to a job."""
+    home = Path.home()
+    variables = {"TOOLCHAINS", "DEVELOPER_DIR", "UE_ROOT", "BLENDER_USER_SCRIPTS",
+                 "VIRTUAL_ENV", "SDKROOT", "JAVA_HOME", "GOROOT", "GOPATH", "RUSTUP_HOME",
+                 "CARGO_HOME", "MACOSX_DEPLOYMENT_TARGET", "CC", "CXX", "SHELL", "LANGUAGE",
+                 "PKG_CONFIG_PATH", "PYTHONUNBUFFERED", "PYTHONDONTWRITEBYTECODE", "UV_OFFLINE",
+                 "UV_PYTHON_DOWNLOADS", "NVM_DIR", "PNPM_HOME", "XCODE_SELECT_PATH"}
+    prefixes = ("LC_", "CMAKE_", "CONDA_", "NVM_", "HOMEBREW_", "XDG_", "BLENDER_USER_")
+    env = {k: v for k, v in os.environ.items() if not is_blocked_env_key(k) and
+           (k in MACOS_ENV_ALLOWLIST or k in variables or k.startswith(prefixes))}
+    extra = [home / ".local/bin", home / ".cargo/bin", Path("/opt/homebrew/bin"),
+             Path("/opt/homebrew/sbin"), Path("/usr/local/bin")]
+    for key in ("VIRTUAL_ENV", "CONDA_PREFIX"):
+        if env.get(key):
+            extra.insert(0, Path(env[key]) / "bin")
+    if env.get("NVM_BIN"):
+        extra.insert(0, Path(env["NVM_BIN"]))
+    games = discover_game_toolchains()
+    for key in ("blender", "unity", "godot", "xcode"):
+        extra.extend(Path(app["path"]).parent for app in games[key])
+    extra.extend(Path(app["editor_cmd"]).parent for app in games["unreal"] if "editor_cmd" in app)
+    bins = [str(p) for p in extra if p.is_absolute() and p.is_dir()]
+    bins.extend(p for p in build_macos_path(home).split(os.pathsep) if p.startswith("/"))
+    bins.extend(["/usr/bin", "/bin", "/usr/sbin", "/sbin"])
+    env.update(HOME=str(home), PATH=os.pathsep.join(dict.fromkeys(bins)))
+    env.setdefault("USER", pwd.getpwuid(os.getuid()).pw_name)
+    env.setdefault("LOGNAME", env["USER"])
+    env.setdefault("TMPDIR", tempfile.gettempdir())
+    env.setdefault("LANG", "en_US.UTF-8")
+    env.setdefault("TERM", "xterm-256color")
+    if state is not None:
+        env.update(network_env(state))
+    for key, value in (extra_env or {}).items():
+        if key in PROXY_KEYS:
+            validate_proxy({key:value})
+        if (not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]{0,127}", key)
+                or is_blocked_env_key(key) or key.upper() in {"TMPDIR", "SHELL", "USER", "LOGNAME", "PWD"}
+                or not isinstance(value, str) or "\0" in value or len(value.encode()) > 65536):
+            raise ValueError("environment_variable_rejected")
+        env[key] = value
+    return env

@@ -1,0 +1,103 @@
+import Foundation
+
+@main
+struct ManagerWireTests {
+    static func main() async throws {
+        var checks = 0
+        func check(_ condition: Bool, line: Int = #line) {
+            guard condition else { fatalError("Manager CLI contract mismatch at \(line)") }
+            checks += 1
+        }
+
+        let args = CommandLine.arguments
+        let bridge = URL(fileURLWithPath: args[1])
+        let cli = BridgeCLI(bridgeURL: bridge)
+        let sessionID = args[2]
+        let conflictID = args[3]
+        let report = try await cli.get(.doctor, DoctorReport.self)
+        check(report.displayVersion == "1.1.0" && report.ready)
+        check(report.daemon?.alive == true && report.daemon?.transportAvailable == "uds")
+        check(report.activeSessions == 1)
+        check(report.snapshotQuota?.records == 1)
+        check(try await cli.get(.daemon("status"), DaemonStatus.self).alive)
+        let workspace = try await cli.get(.workspaces, WorkspaceList.self)
+        check(workspace.workspaces.first?.access == .workspace)
+        check(workspace.workspaces.first?.engine?.names == ["Python"])
+        check(workspace.default == "demo")
+        _ = try await cli.data(.add(args[4], "second", .readOnly, true))
+        check(try await cli.get(.workspaces, WorkspaceList.self).default == "second")
+        _ = try await cli.data(.access("second", .workspace))
+        check(try await cli.get(.workspaces, WorkspaceList.self).workspaces.last?.access == .workspace)
+        let temporary = try await cli.get(.temporary("second",.readWrite,30,.readOnly),WorkspaceList.self)
+        check(temporary.workspaces.last?.expiresAt != nil && temporary.workspaces.last?.access == .readWrite)
+        check(try await cli.get(.label("second","工作笔记"),WorkspaceList.self).workspaces.last?.title == "工作笔记")
+        check(try await cli.get(.rebind("second",nil),WorkspaceList.self).workspaces.last?.name == "second")
+        let net = try await cli.get(.networkSet(["HTTP_PROXY":"http://user:private@localhost:8000"]),NetworkReport.self)
+        check(net.keys == ["HTTP_PROXY"] && net.values["HTTP_PROXY"]?.contains("private") == false)
+        check(try await cli.get(.networkShow,NetworkReport.self).keys == ["HTTP_PROXY"])
+        check(try await cli.get(.doctor,DoctorReport.self).networkEnvKeys == ["HTTP_PROXY"])
+        check(try await cli.get(.networkClear,NetworkReport.self).keys.isEmpty)
+        let events = try await cli.get(.activity,ActivityReport.self)
+        check(events.activity.first?.tool == "workspace_info")
+        check(events.clientActivity.lastSeenAt != nil && events.clientActivity.recentCount > 0)
+        _ = try await cli.data(.setDefault("demo"))
+        _ = try await cli.data(.remove("second"))
+        check(try await cli.get(.workspaces, WorkspaceList.self).workspaces.count == 1)
+        check(try await cli.get(.pause(true), PauseState.self).paused)
+        check(try await cli.get(.pauseStatus, PauseState.self).paused)
+        check(try await cli.get(.pause(false), PauseState.self).paused == false)
+        check(try await cli.get(.modules, ModuleReport.self).modules.core)
+        check(try await cli.get(.dccModule(true), ModuleReport.self).modules.dcc3D)
+        check(try await cli.get(.editors, EditorSessions.self).sessions.isEmpty)
+        let handler = try await cli.get(.plugin("demo", "blender", true), PluginResult.self)
+        check(handler.command?.contains("blender_live_companion.py") == true)
+        let dcc = try await cli.get(.dccStatus, CompanionReport.self)
+        check(dcc.workspaces.first?.blender.installedVersion == "1.1.0")
+        check(dcc.workspaces.first?.unreal.installed == false)
+        _ = try await cli.data(.plugin("demo", "blender", false))
+        check(try await cli.get(.dccModule(false), ModuleReport.self).modules.dcc3D == false)
+        let list = try await cli.get(.snapshots, SnapshotList.self)
+        check(list.quota.records == 3 && list.snapshots.last?.id == conflictID)
+        check((list.quota.trashBytes ?? 0) > 0)
+        check(list.quota.usedBytes == list.quota.blobBytes + (list.quota.trashBytes ?? 0))
+        let removal = try await cli.get(.snapshot(list.snapshots[0].id), SnapshotDetail.self)
+        check(removal.entries.first?.trashFallback == "bridge_trash")
+        let detail = try await cli.get(.snapshot(conflictID), SnapshotDetail.self)
+        let diff = try await cli.get(.diff(conflictID,"file.txt"),SnapshotDiff.self)
+        check(diff.entries.first?.diff?.contains("+bridge") == true)
+        let forecast = try await cli.get(.preview(conflictID), RollbackPreview.self)
+        check(forecast.snapshotCount == 3 && forecast.commandsInWindow == 1)
+        check(detail.entries.first?.afterSize == 6)
+        check(detail.entries.first?.action == "modified")
+        do {
+            _ = try await cli.data(.rollback(conflictID, false))
+            check(false)
+        } catch BridgeCLIError.drift(let paths) {
+            check(paths.first?.hasSuffix("/file.txt") == true)
+        }
+        let undo = try await cli.get(.rollback(conflictID, true), RollbackResult.self)
+        check(undo.rollbackOf == conflictID)
+        check(try await cli.get(.snapshot(undo.snapshotId), SnapshotDetail.self).rollbackOf == conflictID)
+        check(try await cli.get(.sessions, AgentSessions.self).sessions.first?.id == sessionID)
+        let terminal = try await cli.get(.session(sessionID), AgentSessionSummary.self)
+        check(terminal.live && terminal.isDaemon && terminal.pty)
+        check(terminal.output?.contains("visible") == true)
+        check(try await cli.get(.output(sessionID,250),AgentSessionSummary.self).live)
+        check(try await cli.get(.input(sessionID,"hello",true),AgentSessionSummary.self).output?.contains("hello") == true)
+        let stop = try await cli.get(.kill(sessionID), AgentSessionSummary.self)
+        check(stop.status == "cancelled")
+        _ = try await cli.data(.killAll)
+        check(try await cli.get(.doctor, DoctorReport.self).activeSessions == 0)
+        let config = try await cli.get(.clientConfig, ClientConfigSnippet.self)
+        check(config.gemini == bridge.deletingLastPathComponent().appendingPathComponent("gemini").path)
+        check(config.claudeDesktop.mcpServers.values.first?.command == config.gemini)
+        check(try await cli.get(.logs("daemon"), LogTail.self).lines.contains { $0.contains("started") })
+        check(try await cli.get(.logs("stdio"), LogTail.self).source == "stdio")
+        check(try await cli.get(.toolchain, ToolchainReport.self).toolchains.keys.contains("git"))
+        _ = try await cli.data(.enable(false))
+        check(try await cli.get(.doctor, DoctorReport.self).enabled == false)
+        _ = try await cli.data(.enable(true))
+        check(try await cli.get(.doctor, DoctorReport.self).ready)
+        print("ManagerWireTests ALL PASSED (\(checks) checks)")
+    }
+}

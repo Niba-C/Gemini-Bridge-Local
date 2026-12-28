@@ -62,7 +62,7 @@ class InstalledLocal(unittest.TestCase):
 
     def test_owner(self):
         before = snapshot(self.state)
-        self.assertFalse(json.loads(self.call(self.bridge, "doctor", success=False))["ready"])
+        self.assertFalse(json.loads(self.call(self.bridge, "doctor"))["ready"])
         self.assertEqual(before, snapshot(self.state))
         self.call(self.bridge, "enable", success=False)
         self.call(self.bridge, "command", success=False)
@@ -1033,11 +1033,11 @@ local_rc.serve()
               "metadata avoids inspection, synthetic override remains data")
 
     def test_stage_d_exact_version_and_no_migration(self):
-        doctor = json.loads(self.call(self.bridge,"doctor",success=False))
-        self.assertEqual((doctor["local_version"],doctor["backend"]),("0.8.1","0.2.2"))
-        self.assertEqual((self.root / ".local-rc").read_text(),"gemini-bridge-local/0.8.1/1\n")
+        doctor = json.loads(self.call(self.bridge,"doctor"))
+        self.assertEqual((doctor["local_version"],doctor["backend"]),("0.9.0","0.2.2"))
+        self.assertEqual((self.root / ".local-rc").read_text(),"gemini-bridge-local/0.9.0/1\n")
         installer = self.source / "scripts/install-local.py"
-        for old_version in ("0.1.1", "0.2.0", "0.3.0-d1", "0.3.0", "0.3.0-a-canary", "0.4.0-dev", "0.4.0-rc1", "0.5.0", "0.6.0", "0.6.1", "0.7.0", "0.8.0"):
+        for old_version in ("0.1.1", "0.2.0", "0.3.0-d1", "0.3.0", "0.3.0-a-canary", "0.4.0-dev", "0.4.0-rc1", "0.5.0", "0.6.0", "0.6.1", "0.7.0", "0.8.0", "0.8.1"):
             older = self.home / f"old-custom-prefix-{old_version}"
             (older / "state").mkdir(parents=True)
             (older / ".local-rc").write_text(f"gemini-bridge-local/{old_version}/1\n")
@@ -1053,7 +1053,7 @@ local_rc.serve()
 
         # Without protections for both names, traversing one symlink could
         # hide either the old lexical prefix or the old resolved directory.
-        for guarded_version in ("0.3.0-d1", "0.4.0-dev", "0.4.0-rc1", "0.5.0", "0.6.0", "0.6.1", "0.7.0", "0.8.0"):
+        for guarded_version in ("0.3.0-d1", "0.4.0-dev", "0.4.0-rc1", "0.5.0", "0.6.0", "0.6.1", "0.7.0", "0.8.0", "0.8.1"):
             guarded_default = self.home / f"gemini-bridge-local-v{guarded_version}"
             guarded_default.mkdir()
             (guarded_default / "keep").write_text("keep candidate")
@@ -1071,17 +1071,17 @@ local_rc.serve()
 
         source = self.source / "backend/gemini_bridge/local_rc.py"
         data = source.read_bytes()
-        marker = b'LOCAL_VERSION = "0.8.1"'
+        marker = b'LOCAL_VERSION = "0.9.0"'
         self.assertEqual(data.count(marker), 1)
         try:
-            for mismatch_version in (b"0.2.0", b"0.3.0-d1", b"0.3.0", b"0.4.0-dev", b"0.4.0-rc1", b"0.5.0", b"0.6.0", b"0.6.1", b"0.7.0", b"0.8.0"):
+            for mismatch_version in (b"0.2.0", b"0.3.0-d1", b"0.3.0", b"0.4.0-dev", b"0.4.0-rc1", b"0.5.0", b"0.6.0", b"0.6.1", b"0.7.0", b"0.8.0", b"0.8.1"):
                 source.write_bytes(data.replace(marker,b'LOCAL_VERSION = "' + mismatch_version + b'"'))
                 mismatch = self.home / "wrong-release"
                 self.call(sys.executable,"-IB",installer,"--prefix",mismatch,success=False)
                 self.assertFalse(mismatch.exists())
         finally:
             source.write_bytes(data)
-        print("0.8.1 version guard: prior defaults, markers, aliases, nested and mixed-version prefixes refused without changes")
+        print("0.9.0 version guard: prior defaults, markers, aliases, nested and mixed-version prefixes refused without changes")
 
     def test_installed_git_timeout(self):
         # Inject a partial result only in a separate test process, not into an owner-installed launcher.

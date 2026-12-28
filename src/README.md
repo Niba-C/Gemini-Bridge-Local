@@ -1,28 +1,7 @@
-# Gemini Bridge Local v0.8.1
+# Gemini Bridge Local 1.1.0
 
-Gemini Bridge Local v0.8.1 is a focused maintenance release on top of v0.8.0's **Safe Local Toolchain & Test Verification Gateway** (**20 fixed-schema MCP tools**), refining auto-scan defaults for heavy/external `package.json` scripts (`live`, `soak`, `e2e`, `stress`, etc.) and fixing zero-execution static version lookup for aliased `node_modules/.bin/*` tools (`tsc` → `typescript`, `biome` → `@biomejs/biome`, `playwright` → `@playwright/test`).
+Apple Silicon macOS 本地 stdio MCP 连接器。默认 14 个核心工具，按需开启 6 个 3D / DCC 工具。
 
-See [docs/RELEASE-0.8.1.md](docs/RELEASE-0.8.1.md) for full details.
+[安装、切换与恢复](docs/RELEASE-1.1.0.md) · [任务模式操作指南](skills/gemini-bridge-local-v110/SKILL.md)
 
-## Install into an Isolated Directory
-
-```sh
-shasum -a 256 -c SHA256SUMS
-python3 -IB scripts/install-local.py --prefix ~/.local/share/gemini-bridge-local-v0.8.1
-```
-
-Requires `uv` and Python 3.12 (macOS arm64). Existing earlier bridge prefixes (`0.1.1` through `0.8.0`) are never overwritten or migrated.
-
-## Owner CLI Examples
-
-```sh
-B="$HOME/.local/share/gemini-bridge-local-v0.8.1/bridge"
-"$B" toolchain --json
-"$B" toolchain myproj --json
-"$B" task scan myproj --apply
-```
-
-## Tools Exposed (20 Fixed-Schema Tools)
-- Inspection, Diagnostics, Toolchain & Git: `workspace_status`, `inspect_toolchain`, `project_overview`, `list_project_files`, `search_code`, `search_many`, `search_project_files`, `read_files`, `read_project_file`, `read_project_image`, `code_outline`, `check_project_syntax`, `diagnose_project`, `git_read`
-- Safe Multi-File Editing: `prepare_project_changes`, `apply_project_change`, `inspect_project_changes`
-- Allowlisted Commands: `list_project_tasks`, `run_project_check`, `run_project_task`
+使用 Python 3.12 和已安装的 uv。解压后先执行 `shasum -a 256 -c SHA256SUMS`，再运行 `python3.12 -IB scripts/install-local.py --offline`。安装默认停用，登记可信目录、启用并启动 Daemon 后才能使用。
