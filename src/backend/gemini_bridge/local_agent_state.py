@@ -13,12 +13,13 @@ from . import local_host_policy as storage
 
 DIRS = ("daemon", "daemon/queue", "daemon/queue/pending", "daemon/queue/responses",
         "dcc-sessions", "logs", "snapshots", "snapshots/blobs", "snapshots/records",
-        "snapshots/trash", "cache", "sessions")
+        "snapshots/trash", "cache", "sessions", "remote", "remote/keys")
 SNAP_ID = re.compile(r"\d{8}T\d{6}Z-[a-f0-9]{12}")
-LOCKS = ("workspaces.lock", "modules.lock", "snapshots.lock", "daemon/instance.lock",
-         "cache/pdf.lock")
-PLAIN = (*LOCKS, "logs/daemon.log", "logs/stdio.log")
-DOCUMENTS = ("workspaces.json", "modules.json", "pause.json", "snapshots/index.json")
+LOCKS = ("workspaces.lock", "modules.lock", "snapshots.lock", "leases.lock",
+         "daemon/instance.lock", "cache/pdf.lock", "remote/remote.lock")
+PLAIN = (*LOCKS, "logs/daemon.log", "logs/stdio.log", "logs/remote-audit.jsonl")
+DOCUMENTS = ("workspaces.json", "modules.json", "pause.json", "leases.json", "snapshots/index.json",
+             "remote/hosts.json", "remote/locks.json")
 
 
 class BridgeError(ValueError):
@@ -73,9 +74,24 @@ def initialize(state, installation):
         require_private(path)
     defaults = {
         "workspaces.json": dict(format=1, installation=installation, default=None, workspaces={}),
-        "modules.json": dict(format=1, modules={"dcc_3d": False}, updated_at=time.time()),
+        "modules.json": dict(format=1, modules={"dcc_3d": False, "remote": False}, updated_at=time.time()),
         "pause.json": dict(paused=False, updated_at=time.time()),
+        "leases.json": dict(format=1, installation=installation, leases=[]),
         "snapshots/index.json": [],
+        "remote/hosts.json": dict(
+            schema_version="1.3.0",
+            security_defaults=dict(
+                fail_closed_when_manager_offline=True,
+                allow_arbitrary_exec=False,
+                require_host_key_pinning=True,
+                max_single_file_bytes=536870912,
+                transfer_window_10m_bytes=2147483648,
+                max_concurrent_tasks_per_host=2,
+                auto_trip_violation_threshold=3,
+            ),
+            hosts={},
+        ),
+        "remote/locks.json": dict(format=1, locked_hosts={}),
     }
     for name, value in defaults.items():
         path = state / name
@@ -89,7 +105,7 @@ def validate(state, *, deep=True):
         require_private(state / name, stat.S_ISDIR, 0o700)
     for name in (*PLAIN, *DOCUMENTS):
         require_private(state / name)
-    for name in ("daemon/daemon.pid", "daemon/daemon.json", "enabled", "network-env.json",
+    for name in ("daemon/daemon.pid", "daemon/daemon.json", "enabled", "network-env.json", "approvals.json",
                  "cache/gb-pdf-helper.sha256", "cache/gb-pdf-helper"):
         try:
             require_private(state / name, mode=0o700 if name.endswith("gb-pdf-helper") else 0o600)
@@ -97,9 +113,12 @@ def validate(state, *, deep=True):
             pass
     if deep:
         from .local_runtime import network_env
+        from .local_remote_policy import load_hosts_config, load_locks_doc
         network_env(state)
+        load_hosts_config(state)
+        load_locks_doc(state)
         trash = state / "snapshots/trash"
-        for name in ("snapshots", "sessions", "dcc-sessions", "daemon/queue", "cache"):
+        for name in ("snapshots", "sessions", "dcc-sessions", "daemon/queue", "cache", "remote"):
             for path in (state / name).rglob("*"):
                 try:
                     info = path.lstat()

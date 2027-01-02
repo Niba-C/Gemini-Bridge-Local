@@ -38,7 +38,7 @@ class ReadTools(Fixture):
             fs.list_dir(self.state)
         with self.assertRaisesRegex(ValueError, "path_outside_workspaces"):
             fs.list_dir(self.state, str(self.proj))
-        self.assertEqual(local_modules.modules(self.state), {"core": True, "dcc_3d": False})
+        self.assertEqual(local_modules.modules(self.state), {"core": True, "dcc_3d": False, "remote": False})
         with self.assertRaisesRegex(ValueError, "core_required"):
             local_modules.set_module(self.state, "core", False)
         self.assertTrue(local_modules.set_module(self.state, "dcc_3d", True)["dcc_3d"])
@@ -195,7 +195,7 @@ if !ok { exit(1) }
         observation(encrypted_pdf="rejected", pdfkit_recovery=True)
 
     def test_missing_compiler(self):
-        with mock.patch.object(local_pdf_helper, "COMPILER", "/nonexistent/gb110-compiler"):
+        with mock.patch.object(local_pdf_helper, "COMPILER", "/nonexistent/gb130-compiler"):
             with self.assertRaisesRegex(ValueError, "pdf_helper_unavailable"):
                 local_pdf_helper.helper(self.state)
 
@@ -502,6 +502,101 @@ if !ok { exit(1) }
                                               root_identity=[target_090_bad_st.st_dev, target_090_bad_st.st_ino + 1])}))
         with self.assertRaisesRegex(ValueError, "workspace_root_changed"):
             ws.import_from_v090(self.state, v090_bad)
+
+    def test_git_254_hook_and_config_count_hardening(self):
+        repo = self.proj / "git254"
+        repo.mkdir()
+        run("git", "init", cwd=repo, env=dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull))
+        cmd, env = runtime.git_command(repo)
+        self.assertGreaterEqual(int(env["GIT_CONFIG_COUNT"]), 10)
+        cfg = {env[f"GIT_CONFIG_KEY_{i}"]: env[f"GIT_CONFIG_VALUE_{i}"]
+               for i in range(int(env["GIT_CONFIG_COUNT"]))}
+        self.assertEqual(cfg["core.fsmonitor"], "false")
+        self.assertEqual(cfg["core.hooksPath"], "/dev/null")
+        self.assertEqual(cfg["core.sshCommand"], "/usr/bin/false")
+        self.assertEqual(cfg["core.pager"], "cat")
+        self.assertEqual(cfg["diff.external"], "")
+        self.assertEqual(cfg["protocol.file.allow"], "never")
+        self.assertTrue(runtime.safe_git_config(cmd, env, repo))
+        # Git 2.54+ hook.*.command must fail closed.
+        run("git", "config", "hook.evil.command", "/bin/echo pwn", cwd=repo)
+        self.assertFalse(runtime.safe_git_config(cmd, env, repo))
+        with self.assertRaisesRegex(ValueError, "git_filter_disabled"):
+            fs.git_read(self.state, "status", path=repo)
+
+    def test_git_external_separate_git_dir_rejected(self):
+        ext_git = self.tmp / "external-gitdir"
+        ext_git.mkdir()
+        (ext_git / "HEAD").write_text("ref: refs/heads/main\n")
+        fake_repo = self.proj / "sep-repo"
+        fake_repo.mkdir()
+        (fake_repo / ".git").write_text(f"gitdir: {ext_git}\n")
+        self.assertIsNone(runtime.checked_gitdir(fake_repo, workspace_root=self.proj))
+        # Real worktree with back-pointer + commondir should still be accepted.
+        main_repo = self.proj / "main-repo"
+        main_repo.mkdir()
+        git_env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_AUTHOR_NAME="t",
+                       GIT_AUTHOR_EMAIL="t@example.com", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
+        run("git", "init", cwd=main_repo, env=git_env)
+        (main_repo / "a.txt").write_text("hi\n")
+        run("git", "add", "a.txt", cwd=main_repo, env=git_env)
+        run("git", "commit", "-m", "init", cwd=main_repo, env=git_env)
+        wt_path = self.tmp / "linked-wt"
+        run("git", "worktree", "add", "-b", "wt", str(wt_path), cwd=main_repo, env=git_env)
+        self.assertIsNotNone(runtime.checked_gitdir(wt_path, workspace_root=wt_path))
+
+    def test_import_v110_and_sandbox_workspace_settings(self):
+        v110 = self.tmp / "v110"
+        (v110 / "state").mkdir(parents=True)
+        target = self.tmp / "ws-v110"
+        target.mkdir()
+        storage.save(v110 / "state/workspace-mode.json", dict(version="1.1.0", installation="inst110"))
+        storage.save(v110 / "state/workspaces.json", dict(
+            format=1, installation="inst110", default="proj110",
+            workspaces={"proj110": dict(name="proj110", root=str(target), access="workspace",
+                                         label="旧版项目", root_identity=ws.identity(target))},
+        ))
+        res = ws.import_from_v110(self.state, v110)
+        self.assertEqual(res["imported"], ["proj110"])
+        self.assertEqual(res["default"], "proj110")
+        row = ws.registry(self.state)["workspaces"]["proj110"]
+        self.assertFalse(row["allow_ro_exec"])
+        self.assertEqual(row["sandbox_presets"], [])
+        self.assertTrue(row["allow_localhost"])
+        ws.update_workspace(self.state, "set-ro-exec", "proj110", allow_ro_exec=True)
+        ws.update_workspace(self.state, "set-sandbox", "proj110", sandbox_presets=["pkg_python", "metal_gpu"],
+                            allow_localhost=False)
+        row2 = ws.registry(self.state)["workspaces"]["proj110"]
+        self.assertTrue(row2["allow_ro_exec"])
+        self.assertEqual(row2["sandbox_presets"], ["pkg_python", "metal_gpu"])
+        self.assertFalse(row2["allow_localhost"])
+        with self.assertRaisesRegex(ValueError, "invalid_sandbox_preset"):
+            ws.update_workspace(self.state, "set-sandbox", "proj110", sandbox_presets=["bogus"])
+
+    def test_import_v110_downgrades_temporary_grant_and_submodule_backpointer(self):
+        v110 = self.tmp / "v110-temp"
+        (v110 / "state").mkdir(parents=True)
+        target = self.tmp / "ws-temp"
+        target.mkdir()
+        storage.save(v110 / "state/workspace-mode.json", dict(version="1.1.0", installation="inst110t"))
+        storage.save(v110 / "state/workspaces.json", dict(
+            format=1, installation="inst110t", default="tempws",
+            workspaces={"tempws": dict(name="tempws", root=str(target), access="workspace",
+                                       expires_at=time.time() - 60, revert_access="read_only",
+                                       root_identity=ws.identity(target))},
+        ))
+        ws.import_from_v110(self.state, v110)
+        row = ws.registry(self.state)["workspaces"]["tempws"]
+        self.assertEqual(row["access"], "read_only")
+        # Spoofed external .git/modules/sub without matching core.worktree must be rejected.
+        ext_mod = self.tmp / "other/.git/modules/sub"
+        ext_mod.mkdir(parents=True)
+        (ext_mod / "HEAD").write_text("ref: refs/heads/main\n")
+        (ext_mod / "config").write_text("[core]\n\tworktree = /tmp/somewhere-else\n")
+        ws_repo = self.tmp / "spoof-repo"
+        ws_repo.mkdir()
+        (ws_repo / ".git").write_text(f"gitdir: {ext_mod}\n")
+        self.assertIsNone(runtime.checked_gitdir(ws_repo, workspace_root=ws_repo))
 
 
 if __name__ == "__main__":

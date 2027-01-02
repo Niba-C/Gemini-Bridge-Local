@@ -5,12 +5,12 @@ import stat
 import zipfile
 
 from acceptance_support import *
-from setup_v110_upgrade import (APP, ZIP, BASE, DIST, NAME, LABEL, INSTALLED_APP,
+from setup_v130_upgrade import (APP, ZIP, BASE, DIST, NAME, LABEL, INSTALLED_APP,
                                 verify_app, verified_zip)
 
-SETUP = BASE / "setup_v110_upgrade.py"
+SETUP = BASE / "setup_v130_upgrade.py"
 NO_NETWORK = ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network*)"]
-LOCK_HASH = "e3aa8c6c722a49176008fbc51e8744ef7253309b3065995fb5fe577f98680eaf"
+LOCK_HASH = "68a8a9b41220d30b9fbd983b37add4ee25be32210f1d8c42df8261ac54f1ff1b"
 
 
 def fingerprint(root):
@@ -66,7 +66,7 @@ class Release(unittest.TestCase):
         run("/usr/bin/shasum","-a","256","-c","SHA256SUMS",cwd=DIST,env=self.env)
         for i in range(2):
             out = self.tmp/f"repeat{i}"
-            run(sys.executable,"-IB",BASE/"package_110.py","--dist",out,"--app-source",APP,
+            run(sys.executable,"-IB",BASE/"package_130.py","--dist",out,"--app-source",APP,
                 cwd=self.tmp,env=self.env)
             self.assertEqual(verified_zip(out/ZIP.name), expected)
             self.assertEqual((out/ZIP.name).read_bytes(),ZIP.read_bytes())
@@ -83,34 +83,28 @@ class Release(unittest.TestCase):
         lock = self.source/"scripts/requirements-local.txt"
         self.assertEqual(sha256(lock.read_bytes()).hexdigest(), LOCK_HASH)
         self.assertEqual(lock.read_bytes(),(ROOT/"src/scripts/requirements-local.txt").read_bytes())
-        old=ROOT.parent/"local-v1.0.0-release-dev"
-        self.assertEqual(lock.read_bytes(),(old/"src/scripts/requirements-local.txt").read_bytes())
-        oldzip=old/"dist/gemini-bridge-local-v1.0.0-macos.zip"
-        with zipfile.ZipFile(oldzip) as previous:
-            earlier={n.split("/",1)[-1] for n in previous.namelist() if "/backend/" in n and n.endswith(".py")}
-        current={p.relative_to(self.source).as_posix() for p in (self.source/"backend").rglob("*.py")}
-        self.assertGreaterEqual(len(earlier-current),75)
-        self.assertLess(ZIP.stat().st_size,oldzip.stat().st_size)
-        observation(legacy_files_removed=len(earlier-current),baseline_bytes=oldzip.stat().st_size,zip_bytes=ZIP.stat().st_size)
-        self.assertTrue((self.source/"docs/RELEASE-1.1.0.md").exists())
-        self.assertTrue((self.source/"offline/cache-000.bin").exists())
-        skill = (self.source/"skills/gemini-bridge-local-v110/SKILL.md").read_text()
-        self.assertTrue(80 <= len(skill.splitlines()) <= 120)
-        from gemini_bridge.local_agent_tools import CORE,DCC
-        for name in CORE.keys() | DCC.keys():
-            self.assertIn(name,skill)
-        for token in ("prepare_project_changes","apply_project_change","run_project_check","run_project_task"):
-            self.assertNotIn(token,skill)
-        modules = self.source/"backend/gemini_bridge"
-        for name in ("service.py","owner_auth.py","native_host.py","desktop_ui.py"):
-            self.assertFalse((modules/name).exists())
-        for file in [*modules.rglob("*.py"),*(ROOT/"manager-app/Sources").glob("*.swift")]:
+        self.assertIn(b"asyncssh==2.26.0", lock.read_bytes())
+        self.assertTrue((self.source / "docs/RELEASE-1.3.0.md").exists())
+        self.assertTrue((self.source / "offline/cache-000.bin").exists())
+        skill = (self.source / "skills/gemini-bridge-local-v130/SKILL.md").read_text()
+        self.assertTrue(80 <= len(skill.splitlines()) <= 160)
+        from gemini_bridge.local_agent_tools import CORE, DCC, REMOTE
+        for name in CORE.keys() | DCC.keys() | REMOTE.keys():
+            self.assertIn(name, skill)
+        for token in ("prepare_project_changes", "apply_project_change", "run_project_check", "run_project_task",
+                      "dangerouslyDisableSandbox"):
+            self.assertNotIn(token, skill)
+        modules = self.source / "backend/gemini_bridge"
+        for name in ("service.py", "owner_auth.py", "native_host.py", "desktop_ui.py"):
+            self.assertFalse((modules / name).exists())
+        for file in [*modules.rglob("*.py"), *(ROOT / "manager-app/Sources").glob("*.swift")]:
             data = file.read_text()
-            self.assertNotIn(str(Path.home())+"/",data)
-            self.assertNotIn("trycloudflare.com",data)
-            self.assertNotIn("cloudflared",data)
+            self.assertNotIn(str(Path.home()) + "/", data)
+            self.assertNotIn("trycloudflare.com", data)
+            self.assertNotIn("cloudflared", data)
         observation(manifest_entries=count, manifest_bytes=manifest.stat().st_size,
-                    lock_sha256=LOCK_HASH, skill_lines=len(skill.splitlines()))
+                    lock_sha256=LOCK_HASH, skill_lines=len(skill.splitlines()),
+                    zip_bytes=ZIP.stat().st_size)
 
     def test_tampered_release(self):
         self.extract()
@@ -129,16 +123,17 @@ class Release(unittest.TestCase):
         self.install()
         self.assertFalse(Path(self.env["UV_CACHE_DIR"]).exists())
         self.assertFalse(self.cli("doctor")["enabled"])
-        self.assertEqual(self.cli("doctor")["version"],"1.1.0")
-        self.assertEqual(self.cli("module","list")["modules"], {"core":True,"dcc_3d":False})
+        self.assertEqual(self.cli("doctor")["version"],"1.3.0")
+        self.assertEqual(self.cli("module","list")["modules"], {"core":True,"dcc_3d":False,"remote":False})
         self.assertEqual(self.cli("client-config")["gemini"],str(self.prefix/"gemini"))
         py = self.prefix/"runtime/bin/python"
         fields = json.loads(run(*NO_NETWORK,py,"-IB","-c",
             "from gemini_bridge import local_rc as r; r.check_install(); import importlib.metadata as m,json;"
             "print(json.dumps({x.metadata['Name'].lower():x.version for x in m.distributions()}))",
             cwd=self.tmp,env=self.env).stdout)
-        self.assertEqual(len(fields),30)
+        self.assertEqual(len(fields),31)
         self.assertEqual(fields["mcp"],"1.30.0")
+        self.assertEqual(fields["asyncssh"],"2.26.0")
         self.assertNotIn("pillow",fields)
         self.cli("network-env","set","NO_PROXY=localhost")
         for name in (*state_api.DIRS,*state_api.PLAIN,*state_api.DOCUMENTS,"network-env.json"):
@@ -349,7 +344,7 @@ class Release(unittest.TestCase):
                   "Path.lstat = fake_lstat\n"
                   "print(json.dumps(dict(version=rc.install_mode()['version'])))\n",
                   cwd=self.tmp, env=self.env).stdout
-        self.assertEqual(json.loads(out)["version"], "1.1.0")
+        self.assertEqual(json.loads(out)["version"], "1.3.0")
         tampered = dict(doc, prefix_identity=[doc["prefix_identity"][0], doc["prefix_identity"][1] + 1])
         storage.save(mode_path, tampered)
         try:
@@ -358,7 +353,105 @@ class Release(unittest.TestCase):
             self.assertEqual(rejected["error"], "installation_changed")
         finally:
             storage.save(mode_path, doc)
-        self.assertEqual(self.cli("doctor")["version"], "1.1.0")
+        self.assertEqual(self.cli("doctor")["version"], "1.3.0")
+
+    def test_v110_upgrade_aqua(self):
+        old = self.home / ".local/share/gemini-bridge-local-v1.1.0"
+        prior = old / "state"
+        prior.mkdir(parents=True, mode=0o700)
+        (old / ".local-rc").write_text("gemini-bridge-local/1.1.0/1\n")
+        storage.save(prior / "workspace-mode.json", dict(version="1.1.0", installation="old110"))
+        row = dict(name="dev", root=str(self.work), access="workspace", label="开发目录",
+                   root_identity=ws.identity(self.work))
+        storage.save(prior / "workspaces.json", dict(installation="old110", workspaces={"dev": row},
+                                                     default="dev", format=1))
+        before = fingerprint(old)
+        cmd = [sys.executable, "-IB", SETUP, "--import-from-v110", "--daemon"]
+        plan = json.loads(run(*NO_NETWORK, *cmd, "--dry-run", cwd=self.tmp, env=self.env).stdout)
+        self.assertEqual(plan["default"], "dev")
+        self.assertTrue(plan["dry_run"] and plan["daemon"])
+        prefix = Path(plan["prefix"])
+        self.assertFalse(prefix.exists())
+        self.assertEqual(fingerprint(old), before)
+        label = LABEL + ".test." + uuid.uuid4().hex[:16]
+        service = f"gui/{os.getuid()}/{label}"
+        def loaded():
+            return run("/bin/launchctl", "print", service, check=False, env=self.env).returncode == 0
+        self.assertFalse(loaded())
+        try:
+            migrated = json.loads(run(*cmd, "--daemon-label", label, cwd=self.tmp, env=self.env).stdout)
+            self.assertTrue(migrated["doctor"]["ready"] and migrated["doctor"]["daemon"]["aqua_session"])
+            self.assertTrue(migrated["doctor"]["sandbox"]["seatbelt_ok"])
+            self.assertTrue(loaded())
+            doc = storage.read(prefix / "state/workspaces.json")
+            self.assertEqual(doc["workspaces"]["dev"]["access"], "workspace")
+            self.assertFalse(doc["workspaces"]["dev"]["allow_ro_exec"])
+            self.assertEqual(doc["default"], "dev")
+            self.assertEqual(fingerprint(old), before)
+            run(prefix / "bridge", "daemon", "uninstall", "--label", label, cwd=self.tmp, env=self.env)
+            until(lambda: not loaded())
+            observation(legacy_version="1.1.0", dry_run=True, real_migration=True, isolated_aqua=True,
+                        seatbelt_ok=True, old_prefix_unchanged=True, unloaded=True)
+        finally:
+            if loaded():
+                run("/bin/launchctl", "bootout", service, env=self.env, check=False)
+                until(lambda: not loaded())
+
+    def test_replace_app_atomic_swap(self):
+        old_app = self.home / "Applications/Gemini Bridge Manager.app"
+        old_app.mkdir(parents=True)
+        (old_app / "old-marker").write_text("v1.1.0")
+        plan = json.loads(run(*NO_NETWORK, sys.executable, "-IB", SETUP, "--replace-app", "--dry-run",
+                              cwd=self.tmp, env=self.env).stdout)
+        self.assertTrue(plan["replace_app"])
+        self.assertEqual(plan["manager"], str(old_app))
+        result = json.loads(run(*NO_NETWORK, sys.executable, "-IB", SETUP, "--replace-app",
+                                cwd=self.tmp, env=self.env).stdout)
+        self.assertEqual(result["manager"], str(old_app))
+        verify_app(old_app)
+        from setup_v130_upgrade import app_manifest
+        self.assertEqual(app_manifest(old_app), app_manifest(APP))
+        self.assertFalse((old_app / "old-marker").exists())
+        self.assertFalse((self.home / "Applications" / INSTALLED_APP).exists())
+        observation(replace_app=True, verified=True)
+
+    def test_v120_upgrade_aqua(self):
+        old = self.home / ".local/share/gemini-bridge-local-v1.2.0"
+        prior = old / "state"
+        prior.mkdir(parents=True, mode=0o700)
+        (old / ".local-rc").write_text("gemini-bridge-local/1.2.0/1\n")
+        storage.save(prior / "workspace-mode.json", dict(version="1.2.0", installation="old120"))
+        row = dict(name="dev", root=str(self.work), access="workspace", label="开发目录",
+                   root_identity=ws.identity(self.work), allow_ro_exec=True,
+                   sandbox_presets=["pkg_python"], allow_localhost=False)
+        storage.save(prior / "workspaces.json", dict(installation="old120", workspaces={"dev": row},
+                                                     default="dev", format=1))
+        before = fingerprint(old)
+        cmd = [sys.executable, "-IB", SETUP, "--import-from-v120", "--daemon"]
+        plan = json.loads(run(*NO_NETWORK, *cmd, "--dry-run", cwd=self.tmp, env=self.env).stdout)
+        self.assertEqual(plan["default"], "dev")
+        prefix = Path(plan["prefix"])
+        self.assertFalse(prefix.exists())
+        label = LABEL + ".test." + uuid.uuid4().hex[:16]
+        service = f"gui/{os.getuid()}/{label}"
+        def loaded():
+            return run("/bin/launchctl", "print", service, check=False, env=self.env).returncode == 0
+        try:
+            migrated = json.loads(run(*cmd, "--daemon-label", label, cwd=self.tmp, env=self.env).stdout)
+            self.assertTrue(migrated["doctor"]["ready"] and migrated["doctor"]["daemon"]["aqua_session"])
+            self.assertEqual(migrated["doctor"]["modules"], {"core": True, "dcc_3d": False, "remote": False})
+            doc = storage.read(prefix / "state/workspaces.json")
+            self.assertEqual(doc["workspaces"]["dev"]["sandbox_presets"], ["pkg_python"])
+            self.assertFalse(doc["workspaces"]["dev"]["allow_localhost"])
+            self.assertTrue(doc["workspaces"]["dev"]["allow_ro_exec"])
+            self.assertEqual(fingerprint(old), before)
+            run(prefix / "bridge", "daemon", "uninstall", "--label", label, cwd=self.tmp, env=self.env)
+            until(lambda: not loaded())
+            observation(legacy_version="1.2.0", migrated=True, presets_preserved=True, unloaded=True)
+        finally:
+            if loaded():
+                run("/bin/launchctl", "bootout", service, env=self.env, check=False)
+                until(lambda: not loaded())
 
 
 if __name__ == "__main__":

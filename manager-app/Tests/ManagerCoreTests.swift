@@ -12,13 +12,16 @@ struct ManagerCoreTests {
             try BridgeJSON.decode(type, Data(string.utf8))
         }
         let local = try parse(DoctorReport.self, """
-            {"version":"1.1.0","enabled":true,"ready":true,"workspace_count":2,"paused":false,
+            {"version":"1.3.0","enabled":true,"ready":true,"workspace_count":2,"paused":false,
              "daemon":{"alive":true,"transport_available":"file_queue","pid":999,"active_jobs":3},
              "modules":{"core":true,"dcc_3d":true},"active_sessions":3,
+             "sandbox":{"backend":"seatbelt","seatbelt_ok":true,"log_stream_ok":true,"proxy_ok":true,
+                        "pending_approvals":1,"active_leases":2,"active_l3_leases":1},
              "snapshot_quota":{"records":2,"max_records":200,"blob_bytes":10,"max_blob_bytes":524288000}}
             """)
         check(local.enabled && local.ready)
-        check(local.displayVersion == "1.1.0")
+        check(local.displayVersion == "1.3.0")
+        check(local.sandbox?.seatbeltOk == true && local.sandbox?.activeL3Leases == 1)
         check(local.workspaceTotal == 2)
         check(local.activeSessions == 3)
         check(local.daemon?.alive == true)
@@ -91,10 +94,11 @@ struct ManagerCoreTests {
         check(OwnerCommand.add("/tmp/a b", nil, .readOnly, false).arguments[2] == "/tmp/a b")
         check(OwnerCommand.plugin("a", "unreal", true).arguments.contains("--workspace"))
         check(OwnerCommand.dccModule(false).arguments == ["module", "disable", "dcc_3d"])
-        check(BridgePrefixDiscovery.compareVersions("1.1.0","0.9.0") == .orderedDescending)
+        check(BridgePrefixDiscovery.compareVersions("1.3.0","1.1.0") == .orderedDescending)
+        check(BridgePrefixDiscovery.compareVersions("1.3.0","0.9.0") == .orderedDescending)
         check(BridgePrefixDiscovery.compareVersions("0.10.0","0.9.0") == .orderedDescending)
         check(BridgePrefixDiscovery.compareVersions("0.9.0","0.8.1") == .orderedDescending)
-        check(BridgePrefixDiscovery.compareVersions("1.1.0","1.0.0") == .orderedDescending)
+        check(BridgePrefixDiscovery.compareVersions("1.3.0","1.0.0") == .orderedDescending)
         check(BridgePrefixDiscovery.compareVersions("1.0.0","0.9.0") == .orderedDescending)
         let ttl = try parse(WorkspaceEntry.self, """
             {"name":"notes","root":"/tmp/docs","access":"read_write","label":"开发笔记","expires_at":1000,"revert_access":"read_only"}
@@ -132,9 +136,59 @@ struct ManagerCoreTests {
         check(move.displayPath == "demo → extra / shared")
         check(snapshot.scopeText == "demo")
         let fm = FileManager.default
-        let home = fm.temporaryDirectory.appendingPathComponent("gb110-fixture-\(UUID().uuidString)")
+        let ticket = try parse(ApprovalTicket.self, """
+            {"ticket_id":"0123456789abcdef0123456789abcdef","workspace":"demo","cwd":"/tmp/demo",
+             "command_preview":"npm install","command_full":"npm install --verbose","command_full_length":21,
+             "command_truncated":false,"env_overrides":{"NODE_ENV":"test"},
+             "scope_type":"preset","target":"pkg_js","risk_level":"L2",
+             "reason":"need npm registry","status":"pending_approval","created_at":10,"expires_at":310}
+            """)
+        check(ticket.scopeTitle == "工具预设" && ticket.riskLevel == "L2")
+        check(ticket.commandFull == "npm install --verbose" && ticket.commandFullLength == 21)
+        check(ticket.commandTruncated == false && ticket.envOverrides?["NODE_ENV"] == "test")
+        let lease = try parse(SandboxLease.self, """
+            {"lease_id":"l1","workspace":"demo","level":"L3","scope_type":"unsandboxed",
+             "target":"host_unsandboxed","created_at":10,"expires_at":610}
+            """)
+        check(lease.level == "L3" && lease.scopeTitle == "免沙箱")
+        check(OwnerCommand.workspaceRoExec("demo", true).arguments == ["workspace","set-ro-exec","demo","on"])
+        check(OwnerCommand.workspaceSandbox("demo", ["pkg_js"], false).arguments == ["workspace","set-sandbox","demo","--preset","pkg_js","--allow-localhost","off"])
+        check(OwnerCommand.remoteModule(true).arguments == ["module","enable","remote"])
+        check(OwnerCommand.remoteList.arguments == ["remote","list","--heartbeat"])
+        check(OwnerCommand.approvals(true).arguments == ["approval","list","--heartbeat","--pending-only"])
+        check(OwnerCommand.remoteKill("win4090").arguments == ["remote","kill","--host-id=win4090"])
+        check(OwnerCommand.remoteLock("win4090", "-weird").arguments == ["remote","lock","--reason=-weird","--","win4090"])
+        check(OwnerCommand.remoteGrant("win4090", "win4090:http:comfyui", 30).arguments == ["remote","grant","--target=win4090:http:comfyui","--ttl-minutes=30","--","win4090"])
+        check(RemoteCIDRHelper.parse("192.168.137.0/24， 172.20.10.0/28,192.168.137.0/24") == ["192.168.137.0/24", "172.20.10.0/28"])
+        check(RemoteCIDRHelper.formatIPv4CIDR(ipHostOrder: 0xC0A88934, maskHostOrder: 0xFFFFFF00) == "192.168.137.0/24")
+        check(RemoteCIDRHelper.formatIPv4CIDR(ipHostOrder: 0x7F000001, maskHostOrder: 0xFF000000) == nil)
+        check(RemoteCIDRHelper.formatIPv4CIDR(ipHostOrder: 0xA9FEA9FE, maskHostOrder: 0xFFFF0000) == nil)
+        check(RemoteCIDRHelper.formatIPv4CIDR(ipHostOrder: 0xC0A80101, maskHostOrder: 0xFE000000) == nil)
+        check(RemoteCIDRHelper.formatIPv4CIDR(ipHostOrder: 0xC0A80101, maskHostOrder: 0xFFFFFF05) == nil)
+        check(RemoteCIDRHelper.validate(["192.168.137.0/24", "172.20.10.0/28"]) == nil)
+        check(RemoteCIDRHelper.validate([]) != nil)
+        check(RemoteCIDRHelper.validate(["192.168.1.0/4"]) != nil)
+        check(RemoteCIDRHelper.validate(["-192.168.1.0/24"]) != nil)
+        check(OwnerCommand.remoteInitScript("win4090", "windows", ["192.168.137.0/24", "172.20.10.0/28"], "comfyui_blender", nil, 8188, false, ["ops"]).arguments
+              == ["remote","init-script","--os=windows","--preset=comfyui_blender","--comfy-port=8188","--cidr=192.168.137.0/24","--cidr=172.20.10.0/28","--no-keep-current-user","--allow-admin-user=ops","--","win4090"])
+        check(OwnerCommand.remotePair("GBL-PAIR-V1:abc", ["192.168.137.0/24", "172.20.10.0/28"], "RTX 4090", "win4090").arguments
+              == ["remote","pair","--cidr=192.168.137.0/24","--cidr=172.20.10.0/28","--display-name=RTX 4090","--host-id=win4090","--","GBL-PAIR-V1:abc"])
+        let remTicket = try parse(ApprovalTicket.self, """
+            {"ticket_id":"abcdef0123456789abcdef0123456789","workspace":"remote:win4090","cwd":"ssh://win4090",
+             "command_preview":"POST comfyui/prompt","scope_type":"remote","target":"win4090:http:comfyui",
+             "risk_level":"REMOTE","reason":"render","status":"pending_approval","created_at":10,"expires_at":310}
+            """)
+        check(remTicket.scopeTitle == "远端 SSH" && remTicket.riskLevel == "REMOTE")
+        let remReport = try parse(RemoteHostsReport.self, """
+            {"hosts":[],"summary":{"host_count":0,"enabled_hosts":0,"locked_hosts":[],"active_jobs":0,"active_remote_leases":0,"manager_online":true,"fail_closed_when_manager_offline":true}}
+            """)
+        check(remReport.hosts.isEmpty && remReport.summary.failClosedWhenManagerOffline)
+        check(OwnerCommand.sandboxRevokeAll("L3").arguments == ["sandbox","revoke-all","--level","L3"])
+        check(OwnerCommand.approveTicket("t1", "lease", 30).arguments == ["approval","approve","t1","--mode","lease","--ttl-minutes","30"])
+        check(OwnerCommand.denyTicket("t1", true).arguments == ["approval","deny","t1"])
+        let home = fm.temporaryDirectory.appendingPathComponent("gb130-fixture-\(UUID().uuidString)")
         defer { try? fm.removeItem(at: home) }
-        for version in ["0.8.1","1.1.0","1.0.0","0.9.0","0.7.0"] {
+        for version in ["0.8.1","1.3.0","1.2.0","1.1.0","1.0.0","0.9.0","0.7.0"] {
             let root = home.appendingPathComponent(".local/share/gemini-bridge-local-v\(version)")
             try fm.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             for leaf in ["bridge","gemini",".local-rc"] {
@@ -144,10 +198,10 @@ struct ManagerCoreTests {
             }
         }
         let found = BridgePrefixDiscovery.discover(homeDirectory: home)
-        check(found.map(\.version) == ["1.1.0", "1.0.0", "0.9.0", "0.8.1"])
+        check(found.map(\.version) == ["1.3.0", "1.2.0", "1.1.0", "1.0.0", "0.9.0", "0.8.1"])
         check(found.filter(\.isCurrent).count == 1)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: found[0].bridgeURL.path)
-        check(BridgePrefixDiscovery.discover(homeDirectory: home).count == 3)
+        check(BridgePrefixDiscovery.discover(homeDirectory: home).count == 5)
         print("ManagerCoreTests ALL PASSED (\(checks) checks)")
     }
 }

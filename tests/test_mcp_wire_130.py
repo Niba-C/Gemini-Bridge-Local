@@ -2,6 +2,7 @@
 import asyncio
 import base64
 from hashlib import sha256
+import time
 
 from acceptance_support import *
 from gemini_bridge import local_image_tools as images
@@ -177,7 +178,7 @@ class MCPWire(Installed):
                 async def command(*argv, background=False):
                     r = await call(s,"run_command",argv=list(argv),cwd=str(folder),workspace="demo",
                                    wait_seconds=0 if background else 15, timeout_seconds=60,
-                                   env={"CLANG_MODULE_CACHE_PATH":str(self.tmp/"clang-cache"),
+                                   env={"CLANG_MODULE_CACHE_PATH":str(folder/"clang-cache"),
                                         "npm_config_offline":"true","npm_config_update_notifier":"false"})
                     self.assertEqual(r["transport"],"file_queue")
                     deadline = time.monotonic()+65
@@ -257,7 +258,7 @@ class MCPWire(Installed):
                 params=dict(protocolVersion="2025-06-18",capabilities={},clientInfo=dict(name="local",version="1"))))+"\n")
             proc.stdin.flush()
             response = json.loads(proc.stdout.readline())
-            self.assertIn("Gemini Bridge Local 1.1.0",response["result"]["instructions"])
+            self.assertIn("Gemini Bridge Local 1.3.0",response["result"]["instructions"])
             self.assertNotIn("prepare_project_changes",str(response))
             out, err = proc.communicate("bad-wire-secret-100\n",timeout=15)
             for line in out.splitlines():
@@ -339,12 +340,130 @@ class MCPWire(Installed):
                 self.assertEqual([r["workspace"] for r in rows],["extra"]*4)
                 self.assertFalse(rows[0]["ok"])
                 self.assertEqual(rows[0]["error"],"command_failed")
-                self.assertTrue((await s.call_tool("run_command",dict(argv=["X"*150]))).isError)
+                missing_bin = await s.call_tool("run_command",dict(argv=["X"*150]))
+                self.assertTrue(missing_bin.isError or decode(missing_bin)["status"] == "failed")
                 self.assertLessEqual(len(self.cli("activity","--limit","1")["activity"][0]["target"]),120)
         try:
             asyncio.run(check())
         finally:
             self.cli("workspace","remove","extra")
+
+    def test_15_sandbox_elevation_schema_and_ticket_flow(self):
+        async def check():
+            async with self.session() as s:
+                listing = await s.list_tools()
+                by_name = {t.name: t for t in listing.tools}
+                self.assertEqual(len(by_name), 14)
+                run_props = by_name["run_command"].inputSchema["properties"]
+                self.assertNotIn("dangerouslyDisableSandbox", run_props)
+                self.assertIn("elevation", run_props)
+                self.assertIn("approval_ticket_id", run_props)
+                self.assertIn("ticket_id", by_name["check_session"].inputSchema["properties"])
+                blocked = await call(s, "run_command", argv=["/usr/bin/curl", "-sS", "--max-time", "5", "https://registry.npmjs.org/"])
+                self.assertEqual(blocked["status"], "sandbox_blocked")
+                self.assertEqual(blocked["suggested_elevation"]["target"], "pkg_js")
+                # Check approval CLI list is empty before requesting.
+                self.assertEqual(self.cli("approval", "list", "--pending-only")["approvals"], [])
+                # Submit elevation and approve via owner CLI while MCP call waits synchronously.
+                async def approve_soon():
+                    for _ in range(100):
+                        rows = self.cli("approval", "list", "--pending-only")["approvals"]
+                        if rows:
+                            self.cli("approval", "approve", rows[0]["ticket_id"], "--mode", "once")
+                            return rows[0]["ticket_id"]
+                        await asyncio.sleep(0.05)
+                    raise AssertionError("No approval ticket appeared")
+                elev_task = asyncio.create_task(call(
+                    s, "run_command", command="echo mcp_elev_ok",
+                    elevation={"scope_type": "preset", "target": "pkg_js", "reason": "test mcp approval"},
+                ))
+                tid = await approve_soon()
+                elev_res = await elev_task
+                self.assertEqual((elev_res["status"], elev_res["sandbox_level"], elev_res["output"].strip()),
+                                 ("succeeded", "L2", "mcp_elev_ok"))
+                self.assertEqual((await call(s, "check_session", ticket_id=tid))["status"], "consumed")
+
+                # Timeout returns pending_approval well under client timeout, recoverable via check_session().
+                reuse_elev = {"scope_type": "preset", "target": "pkg_js", "reason": "test mcp reuse"}
+                t0 = time.monotonic()
+                pending = await call(s, "run_command", command="echo mcp_reuse_ok", elevation=reuse_elev)
+                elapsed = time.monotonic() - t0
+                self.assertEqual(pending["status"], "pending_approval")
+                self.assertLess(elapsed, 13.0)
+                rtid = pending["ticket_id"]
+                listed = await call(s, "check_session")
+                self.assertTrue(any(row["ticket_id"] == rtid for row in listed["approvals"]))
+
+                async def approve_delayed():
+                    await asyncio.sleep(0.25)
+                    await asyncio.to_thread(self.cli, "approval", "approve", rtid, "--mode", "once")
+
+                t_poll = time.monotonic()
+                poll_task = asyncio.create_task(call(s, "check_session", ticket_id=rtid, wait_seconds=5))
+                await approve_delayed()
+                polled = await poll_task
+                self.assertLess(time.monotonic() - t_poll, 3.0)
+                self.assertEqual(polled["status"], "approved")
+                self.assertFalse(polled["timed_out_waiting"])
+
+                rejected = await s.call_tool(
+                    "run_command",
+                    dict(command="echo mcp_reuse_ok", elevation=reuse_elev, approval_ticket_id=rtid),
+                )
+                self.assertTrue(rejected.isError)
+                err_body = json.loads(rejected.content[0].text)
+                self.assertEqual(err_body["error"], "invalid_arguments")
+                self.assertIn("not both", " ".join(err_body.get("reasons", [])))
+
+                reused = await call(s, "run_command", command="echo mcp_reuse_ok", elevation=reuse_elev)
+                self.assertEqual((reused["status"], reused["sandbox_level"], reused["output"].strip()),
+                                 ("succeeded", "L2", "mcp_reuse_ok"))
+        asyncio.run(check())
+
+    def test_16_remote_module_annotations_and_hot_reload(self):
+        async def check():
+            queue = asyncio.Queue()
+            async def handler(message):
+                if getattr(getattr(message, "root", None), "method", None) == "notifications/tools/list_changed":
+                    await queue.put(True)
+            async with self.session(message_handler=handler) as s:
+                initial = {t.name for t in (await s.list_tools()).tools}
+                self.assertEqual(len(initial), 14)
+                self.assertNotIn("remote_exec", initial)
+                self.cli("module", "enable", "remote")
+                self.assertTrue(await asyncio.wait_for(queue.get(), timeout=5))
+                with_rem = {t.name: t for t in (await s.list_tools()).tools}
+                self.assertEqual(len(with_rem), 20)
+                self.assertNotIn("remote_exec", with_rem)
+                for ro in ("remote_status", "remote_list_dir", "remote_http_get"):
+                    ann = with_rem[ro].annotations
+                    self.assertTrue(ann.readOnlyHint)
+                    self.assertFalse(ann.destructiveHint)
+                    self.assertTrue(ann.idempotentHint)
+                    self.assertFalse(ann.openWorldHint)
+                for rw in ("remote_http_action", "remote_transfer", "remote_run_task"):
+                    ann = with_rem[rw].annotations
+                    self.assertFalse(ann.readOnlyHint)
+                    self.assertFalse(ann.destructiveHint)
+                    self.assertFalse(ann.openWorldHint)
+                self.cli("module", "enable", "dcc_3d")
+                self.assertTrue(await asyncio.wait_for(queue.get(), timeout=5))
+                with_both = {t.name for t in (await s.list_tools()).tools}
+                self.assertEqual(len(with_both), 26)
+                res = await call(s, "remote_status")
+                self.assertEqual(res["hosts"], [])
+                self.cli("module", "disable", "remote")
+                self.assertTrue(await asyncio.wait_for(queue.get(), timeout=5))
+                denied = await s.call_tool("remote_status", {})
+                self.assertTrue(denied.isError)
+                self.assertIn("module_disabled", denied.content[0].text)
+                self.cli("module", "disable", "dcc_3d")
+            observation(remote_hot_reload=[14, 20, 26, 20], remote_exec_absent=True)
+        try:
+            asyncio.run(check())
+        finally:
+            self.cli("module", "disable", "remote")
+            self.cli("module", "disable", "dcc_3d")
 
 
 if __name__ == "__main__":

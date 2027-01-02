@@ -120,7 +120,10 @@ private struct SessionRow: View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
                 Text(item.workspace).font(.headline)
-                Tag(text: item.title, color: item.live ? .blue : item.status == "failed" ? .orange : .secondary)
+                Tag(text: item.title, color: item.live ? .blue : (item.status == "failed" || item.status == "sandbox_blocked") ? .orange : .secondary)
+                if let badge = item.sandboxBadge {
+                    Tag(text: badge, color: item.sandboxLevel == "L3" ? .red : item.sandboxLevel == "L2" ? .orange : .teal)
+                }
                 if item.pty { Tag(text: "PTY", color: .teal) }
                 if item.isDaemon { Tag(text: "Daemon", color: .indigo) }
                 Spacer()
@@ -135,6 +138,29 @@ private struct SessionRow: View {
                 }
             }
             Text(item.commandPreview).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
+            if let warn = item.sandboxWarning, !warn.isEmpty {
+                Label(warn, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption).foregroundStyle(.orange)
+            }
+            if item.sandboxBlocked == true, let viols = item.sandboxViolations, !viols.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("沙箱拦截归因（\(viols.count) 条）：").font(.caption.weight(.medium)).foregroundStyle(.orange)
+                    ForEach(viols.prefix(3)) { v in
+                        Text("• [\(v.source)] \(v.operation) \(v.target)")
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1).truncationMode(.middle)
+                    }
+                    if let sug = item.suggestedElevation, !sug.target.isEmpty {
+                        Text("最小提权建议：\(sug.level) \(sug.scopeType) → \(sug.target)")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(sug.level == "L3" ? .red : .blue)
+                    }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+            }
             if let selected = store.session, selected.id == item.id {
                 HStack {
                     Picker("输出行数", selection: Binding(get: { store.outputLines }, set: { value in

@@ -15,7 +15,7 @@ from unittest.mock import patch
 import uuid
 
 ROOT = Path(__file__).resolve().parent
-SOURCE = Path(os.environ.get("GB110_TEST_SOURCE", str(ROOT / "src"))).resolve()
+SOURCE = Path(os.environ.get("GB130_TEST_SOURCE", str(ROOT / "src"))).resolve()
 sys.path.insert(0, str(SOURCE / "backend"))
 from gemini_bridge import local_agent_state as state_api, local_host_policy as storage
 from gemini_bridge import local_daemon_ipc as ipc, local_workspaces as ws
@@ -70,7 +70,7 @@ def observation(**fields):
 
 
 def temp_dir(case, label="unit", *, shared=False):
-    path = Path(tempfile.mkdtemp(prefix="gb110-" + label + "-")).resolve()
+    path = Path(tempfile.mkdtemp(prefix="gb130-" + label + "-")).resolve()
     cleanup = case.addClassCleanup if shared else case.addCleanup
     cleanup(shutil.rmtree, path)
     return path
@@ -120,7 +120,7 @@ class Installed(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = temp_dir(cls, "installed", shared=True)
-        cls.prefix = ((cls.tmp / "home/.local/share/gemini-bridge-local-v1.1.0")
+        cls.prefix = ((cls.tmp / "home/.local/share/gemini-bridge-local-v1.3.0")
                       if getattr(cls, "discoverable", False) else cls.tmp / ("install-" + "p"*64))
         cls.state = cls.prefix / "state"
         cls.bridge = cls.prefix / "bridge"

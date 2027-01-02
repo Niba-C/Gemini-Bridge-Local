@@ -54,11 +54,13 @@ def bundle(cache):
             members[path.relative_to(cache).as_posix()] = raw
         for path in (link.parent/(link.name+".http"), link.parent/(link.name+".msgpack"),
                      cache/SIMPLE/(link.parent.name+".rkyv")):
+            if not path.exists() and path.suffix == ".msgpack":
+                continue
             if path.resolve(strict=True) != path:
                 raise ValueError("Unexpected cache metadata link.")
             members[path.relative_to(cache).as_posix()] = path.read_bytes()
-    if len(links) != 30:
-        raise ValueError("Expected the 30 locked macOS distributions.")
+    if len(links) != 31:
+        raise ValueError("Expected the 31 locked macOS distributions.")
     members["links.json"] = json.dumps(links, sort_keys=True, separators=(",", ":")).encode()
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w") as z:
@@ -99,7 +101,7 @@ def unpack(folder, cache):
             with dst.open("xb") as output:
                 output.write(z.read(info))
         links = json.loads(z.read("links.json"))
-        if len(links) != 30:
+        if len(links) != 31:
             raise ValueError("Unexpected wheel count.")
         for name, dest in links.items():
             rel = Path(name)

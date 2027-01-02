@@ -5,7 +5,7 @@ struct OverviewView: View {
 
     var body: some View {
         PanelPage(title: "本地运行状态", hint: "通过本机标准输入输出连接 MCP 客户端。项目文件和终端会话由当前用户的 Daemon 管理。") {
-            Panel(title: "Gemini Bridge Local 1.1.0", symbol: "desktopcomputer") {
+            Panel(title: "Gemini Bridge Local 1.3.0", symbol: "desktopcomputer") {
                 HStack(spacing: 12) {
                     StatusLight(store: store)
                     if let channel = store.report?.daemon?.transportAvailable, channel != "none" {
@@ -22,8 +22,14 @@ struct OverviewView: View {
                 }
                 HStack {
                     Tag(text: store.daemonUp ? "本地服务在线" : "本地服务离线", color: store.daemonUp ? .green : .orange)
+                    if let sb = store.report?.sandbox {
+                        Tag(text: sb.seatbeltOk ? "Seatbelt 就绪" : "Seatbelt 异常", color: sb.seatbeltOk ? .teal : .orange)
+                        Tag(text: sb.logStreamOk ? "Log 监控在线" : "Log 监控离线", color: sb.logStreamOk ? .teal : .secondary)
+                        Tag(text: sb.proxyOk ? "出口代理在线" : "出口代理离线", color: sb.proxyOk ? .teal : .secondary)
+                    }
                     Text(store.clientText).foregroundStyle(.secondary).monospacedDigit()
                 }
+                L3KillSwitchBanner(store: store)
                 if store.report?.ready != true || store.report?.clientActivity?.lastSeenAt == nil {
                     ViewThatFits {
                         HStack(spacing: 10) { checklist }
@@ -34,9 +40,13 @@ struct OverviewView: View {
                 HStack(spacing: 16) {
                     Metric(value: store.report?.workspaceTotal ?? 0, title: "已登记工作区")
                     Divider()
-                    Metric(value: store.dccEnabled ? 20 : 14, title: "当前工具")
+                    Metric(value: 14 + (store.dccEnabled ? 6 : 0) + (store.remoteEnabled ? 6 : 0), title: "当前工具")
                     Divider()
                     Metric(value: store.running, title: "运行中")
+                    Divider()
+                    Metric(value: store.pendingApprovals.count, title: "待审批")
+                    Divider()
+                    Metric(value: store.leases.count, title: "活跃租约")
                     Divider()
                     Metric(value: store.report?.snapshotQuota?.records ?? 0, title: "快照记录")
                 }.frame(height: 58)

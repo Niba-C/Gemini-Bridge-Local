@@ -15,14 +15,26 @@ import time
 import uuid
 from contextlib import suppress
 
-from . import local_daemon_ipc as ipc, local_host_policy as policy, local_runtime as runtime
-from . import local_rc as rc, local_agent_tools as tools, local_agent_fs as fs
-from . import local_modules as modules, local_snapshots as snapshots
+from . import (
+    local_agent_fs as fs,
+    local_agent_tools as tools,
+    local_approvals as approvals,
+    local_daemon_ipc as ipc,
+    local_egress_proxy as egress,
+    local_host_policy as policy,
+    local_modules as modules,
+    local_rc as rc,
+    local_remote as remote,
+    local_runtime as runtime,
+    local_sandbox as sandbox,
+    local_snapshots as snapshots,
+    local_violations as violations,
+)
 from .local_agent_patch import apply_patch
 from .local_agent_state import BridgeError, require_active, client_session
 from .local_sessions import Sessions, stop_group
 
-LABEL = "com.geminibridge.local.v110.daemon"
+LABEL = "com.geminibridge.local.v130.daemon"
 
 
 def audit(state, event, **fields):
@@ -34,12 +46,51 @@ def audit(state, event, **fields):
 class Agent:
     def __init__(self, state, stop):
         self.state, self.stop = state, stop
-        self.sessions = Sessions(state, stop)
+        self.violations = violations.ViolationStore()
+        self.log_monitor = violations.LogStreamMonitor(self.violations, stop)
+        self.log_monitor.start()
+        self.log_monitor.ready.wait(timeout=2.0)
+        self.proxy_manager = egress.EgressProxyManager(self.violations)
+        self.proxy_manager.start()
+        self.broker = approvals.ApprovalBroker(state, bridge_root=state.parent)
+        self.remote = remote.RemoteService(state, self.broker, stop)
+        self.sandbox_backend = sandbox.SeatbeltBackend()
+        self.sessions = Sessions(
+            state,
+            stop,
+            violation_store=self.violations,
+            proxy_manager=self.proxy_manager,
+            broker=self.broker,
+            sandbox_backend=self.sandbox_backend,
+            bridge_root=state.parent,
+        )
         self.headless = set()
         self.lock = threading.Lock()
         self.events = deque(maxlen=100)
         self.last_client_seen_at = self.last_client_tool = self.last_client_session_id = None
         self._idempotency = OrderedDict()
+
+    def sandbox_status(self):
+        leases = approvals.active_leases(self.state)
+        l3_leases = [l for l in leases if l.get("level") == "L3"]
+        return dict(
+            backend=self.sandbox_backend.name,
+            seatbelt_ok=bool(self.sessions.sandbox_health.get("ok")),
+            seatbelt_error=self.sessions.sandbox_health.get("error"),
+            log_stream_ok=self.log_monitor.healthy,
+            proxy_ok=self.proxy_manager.healthy,
+            pending_approvals=self.broker.pending_count(),
+            active_leases=len(leases),
+            active_l3_leases=len(l3_leases),
+        )
+
+    def shutdown_services(self):
+        with suppress(Exception):
+            self.remote.shutdown()
+        with suppress(Exception):
+            self.proxy_manager.stop()
+        with suppress(Exception):
+            self.log_monitor.stop()
 
     def count(self):
         with self.sessions.lock, self.lock:
@@ -59,7 +110,7 @@ class Agent:
                 binary=(data.get("command") or "").strip().split(" ",1)[0]
             name=Path(binary).name if isinstance(binary,str) else ""
             return (name if re.fullmatch(r"[\w.+-]+",name) else "shell")[:118]+" …"
-        for key in ("path","asset_path","script_path","action","snapshot_id","to_snapshot_id","session_id"):
+        for key in ("path","asset_path","script_path","action","snapshot_id","to_snapshot_id","session_id","ticket_id","host_id","service_id","template_id","remote_root_id","job_id"):
             if isinstance(data.get(key),str):
                 return runtime.redact_proxy(data[key])[:120]
         return ""
@@ -99,8 +150,10 @@ class Agent:
             result=self._dispatch(op,payload)
             if result.get("ok") is False:
                 error="editor_error"
-            elif op=="run_command" and result.get("status") in {"failed","timed_out","interrupted","cancelled"}:
+            elif op=="run_command" and result.get("status") in {"failed","timed_out","interrupted","cancelled","sandbox_blocked"}:
                 error="command_"+result["status"]
+            elif op=="run_command" and result.get("status") == "user_denied_final":
+                error="elevation_denied"
             elif op=="git_read" and result.get("exit_code"):
                 error="git_failed"
             return result
@@ -122,7 +175,78 @@ class Agent:
 
     def _dispatch(self, op, payload):
         if op == "ping":
-            return dict(alive=True, active_jobs=self.count(),client_activity=self.activity())
+            return dict(alive=True, active_jobs=self.count(), client_activity=self.activity(),
+                        sandbox=self.sandbox_status(), remote=self.remote.status_summary())
+        if op == "owner_sandbox_status":
+            return self.sandbox_status()
+        if op == "owner_approvals":
+            if payload.get("heartbeat"):
+                self.broker.mark_manager_seen()
+            return dict(approvals=self.broker.list_tickets(only_pending=bool(payload.get("pending_only"))))
+        if op == "owner_remote_status":
+            if payload.get("heartbeat"):
+                self.broker.mark_manager_seen()
+            return self.remote.list_hosts()
+        if op == "owner_remote_remove":
+            return self.remote.remove_host(payload["host_id"], delete_keys=bool(payload.get("delete_keys")))
+        if op == "owner_remote_test":
+            return self.remote.self_test_host(payload["host_id"])
+        if op == "owner_remote_kill":
+            return self.remote.kill_switch(payload.get("host_id"))
+        if op == "owner_remote_lock":
+            return self.remote.lock_host(payload["host_id"], payload.get("reason") or "owner_locked")
+        if op == "owner_remote_unlock":
+            return self.remote.unlock_host(payload["host_id"])
+        if op == "owner_remote_grant_lease":
+            from .local_remote_policy import load_hosts_config, load_locks_doc
+            host_id = payload["host_id"]
+            cfg, hashes = load_hosts_config(self.state)
+            hcfg = cfg.hosts.get(host_id)
+            if hcfg is None:
+                raise BridgeError("unknown_remote_host", host_id=host_id)
+            if not hcfg.enabled:
+                raise BridgeError("remote_host_disabled", host_id=host_id)
+            if host_id in load_locks_doc(self.state).get("locked_hosts", {}):
+                raise BridgeError("remote_host_locked", host_id=host_id)
+            return approvals.grant_remote_lease(
+                self.state,
+                host_id,
+                hashes[host_id],
+                payload["target"],
+                int(payload["ttl_minutes"]),
+                granted_by="owner_cli",
+            )
+        if op == "owner_approve":
+            return self.broker.approve(
+                payload["ticket_id"],
+                mode=payload.get("mode", "once"),
+                ttl_minutes=payload.get("ttl_minutes"),
+            )
+        if op == "owner_deny":
+            return self.broker.deny(
+                payload["ticket_id"],
+                lock_session=bool(payload.get("lock_session", True)),
+            )
+        if op == "owner_leases":
+            return dict(leases=approvals.active_leases(self.state, workspace=payload.get("workspace")))
+        if op == "owner_grant_lease":
+            ws_name = payload["workspace"]
+            ws_row = fs.ws.registry(self.state)["workspaces"].get(ws_name)
+            if not ws_row:
+                raise BridgeError("unknown_workspace")
+            return approvals.grant_lease(
+                self.state,
+                ws_row,
+                payload["scope_type"],
+                payload["target"],
+                int(payload["ttl_minutes"]),
+                granted_by="owner_cli",
+                bridge_root=self.state.parent,
+            )
+        if op == "owner_revoke_lease":
+            return approvals.revoke_lease(self.state, payload["lease_id"])
+        if op == "owner_revoke_all_leases":
+            return approvals.revoke_all_leases(self.state, level=payload.get("level"))
         if op=="owner_activity":
             summary=self.activity()
             with self.lock:
@@ -144,6 +268,8 @@ class Agent:
                   "dcc_rpc": "dcc_live_action" if "action" in payload else "dcc_live_exec"}[op]
         if op in tools.DCC:
             modules.require_dcc(self.state)
+        if op in tools.REMOTE:
+            modules.require_remote(self.state)
         if op not in tools.READ_ONLY and not (op == "control_session" and payload.get("action") == "kill"):
             require_active(self.state)
         data = tools.validated(op, payload)
@@ -188,6 +314,8 @@ class Agent:
         effect={}
         if op in ("run_command","control_session"):
             data["on_started"]=lambda session_id: effect.update(session_id=session_id,status="already_dispatched")
+        elif op in ("remote_http_action", "remote_transfer", "remote_run_task"):
+            data["on_started"]=lambda info: effect.update(status="already_dispatched", **(info if isinstance(info, dict) else {"id": info}))
         try:
             result=self._execute(op,data)
         except Exception:
@@ -197,6 +325,10 @@ class Agent:
                 else:
                     self._idempotency.pop(key,None)
             raise
+        if op in ("run_command", "remote_http_action", "remote_transfer", "remote_run_task") and result.get("status") in {"pending_approval", "user_denied_final", "approval_expired"}:
+            with self.lock:
+                self._idempotency.pop(key, None)
+            return result
         with self.lock:
             self._idempotency[key]=(time.monotonic(),signature,dict(result))
             self._idempotency.move_to_end(key)
@@ -205,6 +337,8 @@ class Agent:
     def _execute(self, op, data):
         if op in tools.DCC:
             return self.dcc(op, data)
+        if op in tools.REMOTE:
+            return getattr(self.remote, op)(**data)
         if op in ("run_command", "check_session", "control_session"):
             return getattr(self.sessions, op)(**data)
         if op == "workspace_info":
@@ -257,6 +391,7 @@ def run(state):
             path.unlink(missing_ok=True)
             pid.unlink(missing_ok=True)
             agent.sessions.kill_all()
+            agent.shutdown_services()
             server.close()
             audit(state, "stopped", pid=os.getpid())
 

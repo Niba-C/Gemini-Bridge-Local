@@ -13,7 +13,7 @@ from gemini_bridge.local_runtime import discover_game_toolchains
 
 def main():
     engine = next(item for item in discover_game_toolchains()["unreal"] if item.get("editor_cmd"))
-    with tempfile.TemporaryDirectory(prefix="gb110-ue-") as td:
+    with tempfile.TemporaryDirectory(prefix="gb130-ue-") as td:
         folder = Path(td).resolve()
         (folder / "Content/Python").mkdir(parents=True)
         (folder / "Config").mkdir()

@@ -10,9 +10,10 @@ PathArg = Annotated[str, Field(min_length=1, max_length=4096)]
 Name = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")]
 Digest = Annotated[str, Field(pattern="^[a-f0-9]{64}$")]
 SessionID = Annotated[str, Field(pattern="^[a-f0-9]{32}$")]
+TicketID = Annotated[str, Field(pattern="^[a-f0-9]{32}$")]
 Duration = Annotated[int, Field(ge=1, le=86400)]
 Positive = Annotated[int, Field(ge=1, le=2147483647)]
-Status = Literal["running", "succeeded", "failed", "timed_out", "cancelled", "interrupted"]
+Status = Literal["running", "succeeded", "failed", "timed_out", "cancelled", "interrupted", "sandbox_blocked"]
 
 
 class Strict(BaseModel):
@@ -77,8 +78,9 @@ class Git(Scope):
 
 
 class Check(Strict):
-    """List recent sessions or poll one by session_id. Resume at next_offset, or filter the tail by literal grep."""
+    """List recent sessions and open approval tickets, poll one by session_id, or check/long-poll an approval ticket via ticket_id (wait_seconds waits up to 12s for approval/denial/expiry)."""
     session_id: SessionID | None = None
+    ticket_id: TicketID | None = None
     tail_lines: int = Field(100, ge=1, le=2000)
     offset_bytes: int | None = Field(None, ge=0, le=2**63-1)
     wait_seconds: float = Field(0.0,ge=0,le=30)
@@ -89,6 +91,12 @@ class Check(Strict):
     grep: str | None = Field(None, max_length=512)
     status: Status | None = None
     limit: int = Field(30, ge=1, le=200)
+
+    @model_validator(mode="after")
+    def check_target(self):
+        if self.ticket_id is not None and self.session_id is not None:
+            raise ValueError("cannot combine ticket_id with session_id")
+        return self
 
 
 class Replacement(Strict):
@@ -154,8 +162,22 @@ class Rollback(Strict):
         return self
 
 
+class ElevationRequest(Strict):
+    """Structured out-of-band elevation request reviewed in Gemini Bridge Manager."""
+    scope_type: Literal["preset", "net_domain", "fs_write", "unsandboxed"]
+    target: str = Field(min_length=1, max_length=512)
+    reason: str = Field(min_length=1, max_length=500)
+    requested_ttl_minutes: int | None = Field(None, ge=1, le=480)
+
+    @model_validator(mode="after")
+    def cap_l3_ttl(self):
+        if self.scope_type == "unsandboxed" and self.requested_ttl_minutes is not None and self.requested_ttl_minutes > 15:
+            raise ValueError("invalid_l3_ttl: requested_ttl_minutes must be <= 15 for unsandboxed")
+        return self
+
+
 class Run(Workspace):
-    """Execute trusted host argv or shell command in a registered cwd. Use pty for input, is_daemon for servers. Host processes have full user privileges. Poll with check_session."""
+    """Execute argv or shell command in a Seatbelt sandbox (L1 default on workspace, L0 read-only opt-in). On sandbox_blocked, inspect suggested_elevation and retry with structured elevation (waits up to 8s or returns pending_approval + ticket_id; prompt stays open 5 min). Poll with check_session(ticket_id=..., wait_seconds=10). Once approved, either retry with approval_ticket_id WITHOUT elevation (mutually exclusive) or resend the identical call with elevation (no approval_ticket_id) to auto-reuse it; if ticket_id was lost on timeout, call check_session() and read approvals. Never retry after user_denied_final."""
     request_id: RequestID | None = None
     wait_for_pattern: str | None = Field(None,min_length=1,max_length=256)
     strip_ansi: bool = False
@@ -168,11 +190,15 @@ class Run(Workspace):
     pty: bool = False
     is_daemon: bool = False
     track_artifacts: bool = False
+    elevation: ElevationRequest | None = None
+    approval_ticket_id: TicketID | None = None
 
     @model_validator(mode="after")
     def check_form(self):
         if (self.command is None) == (self.argv is None):
             raise ValueError("provide exactly one of command and argv")
+        if self.elevation is not None and self.approval_ticket_id is not None:
+            raise ValueError("provide either elevation or approval_ticket_id, not both")
         return self
 
 
@@ -194,7 +220,8 @@ CORE = {
     "run_command": Run, "control_session": Control,
 }
 READ_ONLY = frozenset(("workspace_info", "list_dir", "find_files", "grep_search", "read_file",
-                       "git_read", "check_session", "inspect_3d_asset", "dcc_sessions"))
+                       "git_read", "check_session", "inspect_3d_asset", "dcc_sessions",
+                       "remote_status", "remote_list_dir", "remote_http_get"))
 View = Literal["front", "back", "left", "right", "iso", "top", "closeup_top"]
 
 
@@ -260,21 +287,114 @@ DCC = {"inspect_3d_asset": Inspect, "render_3d_preview": Render, "compose_contac
        "dcc_sessions": Editors, "dcc_live_action": Action, "dcc_live_exec": Execute}
 
 
+class RemoteStatus(Strict):
+    """List pinned remote SSH hosts, lock state, active leases and services, or poll an async remote_run_task job by job_id."""
+    host_id: Name | None = None
+    job_id: SessionID | None = None
+
+
+class RemoteListDir(Strict):
+    """List files inside an allowlisted remote SFTP root (read-only, filters symlinks and disallowed extensions)."""
+    host_id: Name
+    remote_root_id: Name
+    rel_dir: str = Field("", max_length=1024)
+    max_entries: int = Field(200, ge=1, le=200)
+
+
+class RemoteHttpGet(Strict):
+    """Send a read-only GET over SSH direct-tcpip to a pinned loopback HTTP service (e.g. ComfyUI /system_stats, /queue, /history)."""
+    host_id: Name
+    service_id: Name
+    path: str = Field(min_length=1, max_length=1024)
+    query: dict[str, str] | None = Field(None, max_length=32)
+
+
+class RemoteHttpAction(Strict):
+    """Send a controlled action over SSH direct-tcpip to a pinned loopback HTTP service (requires remote lease or Manager approval; inspects ComfyUI /prompt workflows from json_body or json_body_local_path and saves /view binaries with snapshot_id)."""
+    request_id: RequestID | None = None
+    host_id: Name
+    service_id: Name
+    method: Literal["GET", "POST", "PUT", "DELETE"]
+    path: str = Field(min_length=1, max_length=1024)
+    query: dict[str, str] | None = Field(None, max_length=32)
+    json_body: dict[str, Any] | None = None
+    json_body_local_path: PathArg | None = None
+    upload_local_path: PathArg | None = None
+    save_to_local_path: PathArg | None = None
+    workspace: Name | None = None
+    overwrite: bool = True
+    reason: str | None = Field(None, max_length=500)
+    requested_ttl_minutes: int | None = Field(None, ge=1, le=240)
+    approval_ticket_id: TicketID | None = None
+
+    @model_validator(mode="after")
+    def check_body_sources(self):
+        if self.json_body is not None and self.json_body_local_path is not None:
+            raise ValueError("provide at most one of json_body and json_body_local_path")
+        return self
+
+
+class RemoteTransfer(Strict):
+    """Upload or download a single file via hardened SFTP between a Mac workspace and an allowlisted remote root (requires remote lease or Manager approval; downloads create snapshot_id)."""
+    request_id: RequestID | None = None
+    host_id: Name
+    direction: Literal["upload", "download"]
+    local_path: PathArg
+    remote_root_id: Name
+    remote_rel_path: str = Field(min_length=1, max_length=1024)
+    workspace: Name | None = None
+    overwrite: bool = False
+    reason: str | None = Field(None, max_length=500)
+    requested_ttl_minutes: int | None = Field(None, ge=1, le=240)
+    approval_ticket_id: TicketID | None = None
+
+
+class RemoteRunTask(Strict):
+    """Execute a typed, zero-shell allowlisted task template on a pinned remote host via restricted dispatcher (requires remote lease or Manager approval; poll async jobs via remote_status)."""
+    request_id: RequestID | None = None
+    host_id: Name
+    template_id: Name
+    params: dict[str, Any] = Field(default_factory=dict)
+    async_mode: bool = False
+    reason: str | None = Field(None, max_length=500)
+    requested_ttl_minutes: int | None = Field(None, ge=1, le=240)
+    approval_ticket_id: TicketID | None = None
+
+
+REMOTE = {
+    "remote_status": RemoteStatus,
+    "remote_list_dir": RemoteListDir,
+    "remote_http_get": RemoteHttpGet,
+    "remote_http_action": RemoteHttpAction,
+    "remote_transfer": RemoteTransfer,
+    "remote_run_task": RemoteRunTask,
+}
+REMOTE_READ_ONLY = frozenset(("remote_status", "remote_list_dir", "remote_http_get"))
+
+
 def register_agent_tools(enabled):
     """Build a catalog for the current module settings. Use the same models as the host."""
     from mcp.types import Tool, ToolAnnotations
-    models = {**CORE, **(DCC if enabled["dcc_3d"] else {})}
+    models = {
+        **CORE,
+        **(DCC if enabled.get("dcc_3d") else {}),
+        **(REMOTE if enabled.get("remote") else {}),
+    }
     return {name: Tool(name=name, description=model.__doc__, inputSchema=model.model_json_schema(),
                        annotations=ToolAnnotations(
                            readOnlyHint=name in READ_ONLY,
-                           destructiveHint=name not in READ_ONLY | {"render_3d_preview", "compose_contact_sheet"},
+                           destructiveHint=name not in READ_ONLY | {
+                               "render_3d_preview", "compose_contact_sheet",
+                               "remote_http_action", "remote_transfer", "remote_run_task",
+                           },
+                           idempotentHint=name in READ_ONLY,
                            openWorldHint=name in {"run_command", "control_session", "dcc_live_action", "dcc_live_exec"}))
             for name, model in models.items()}
 
 
 
 def validated(name, payload, *, drop_request_id=False):
-    model = CORE.get(name) or DCC.get(name)
+    model = CORE.get(name) or DCC.get(name) or REMOTE.get(name)
     if not model:
         raise BridgeError("unknown_operation")
     try:

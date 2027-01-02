@@ -18,7 +18,7 @@ struct WorkspacesView: View {
             HStack {
                 Button("添加目录", systemImage: "folder.badge.plus") { picking = true }
                     .buttonStyle(.borderedProminent)
-                let old = store.installations.filter { ["1.0.0", "0.9.0"].contains($0.version) }
+                let old = store.installations.filter { ["1.2.0", "1.1.0", "1.0.0", "0.9.0"].contains($0.version) }
                 if !old.isEmpty {
                     Menu("导入旧版工作区") {
                         ForEach(old) { source in Button("v" + source.version) { pendingImport = source } }
@@ -27,7 +27,7 @@ struct WorkspacesView: View {
                 TextField("搜索名称或路径", text: $filter).textFieldStyle(.roundedBorder)
                 Text("共 \(store.workspaces.count) 个").foregroundStyle(.secondary)
             }
-            Text("可拖入文件夹登记。仅为可信目录开启执行权限，命令将以当前用户身份运行。")
+            Text("可拖入文件夹登记。开启执行权限的目录默认运行在 L1 Seatbelt 沙箱中，越界或外网需经本机审批。")
                 .font(.callout).foregroundStyle(.secondary)
             if store.workspaces.isEmpty {
                 ContentUnavailableView("尚未登记目录", systemImage: "folder",
@@ -55,10 +55,14 @@ struct WorkspacesView: View {
                             set: { if !$0 { pendingImport = nil } }), presenting: pendingImport) { source in
             Button("保留原权限并导入") {
                 let path = source.prefixURL.path
-                store.perform(source.version == "1.0.0" ? .importV100(path) : .importLegacy(path, false), "已导入登记")
+                let cmd: OwnerCommand = source.version == "1.2.0" ? .importV120(path)
+                    : source.version == "1.1.0" ? .importV110(path)
+                    : source.version == "1.0.0" ? .importV100(path)
+                    : .importLegacy(path, false)
+                store.perform(cmd, "已导入登记")
             }
         } message: { source in
-            Text("从 v\(source.version) 导入登记与默认项。旧版可执行的项目仍可执行，v0.9.0 的可编辑项目会获得执行权限。")
+            Text("从 v\(source.version) 导入登记与默认项。旧版可执行的项目仍可执行（默认运行在 L1 沙箱中），v0.9.0 的可编辑项目会获得执行权限。")
         }
         .confirmationDialog("移除工作区", isPresented: Binding(get: { toRemove != nil },
                             set: { if !$0 { toRemove = nil } }), presenting: toRemove) { item in
@@ -132,6 +136,69 @@ private struct WorkspacePanel: View {
                 }
                 Button("移除", role: .destructive, action: remove)
             }
+            Divider()
+            if entry.access == .workspace {
+                let presets = Set(entry.sandboxPresets ?? [])
+                let wsLeases = store.leases.filter { $0.workspace == entry.name }
+                let hasL3 = wsLeases.contains { $0.level == "L3" }
+                let badgeText = hasL3 ? "L3 免沙箱生效" : (!presets.isEmpty || !wsLeases.isEmpty ? "L2 沙箱开小口" : "L1 标准沙箱")
+                let badgeColor: Color = hasL3 ? .red : (!presets.isEmpty || !wsLeases.isEmpty ? .orange : .teal)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 10) {
+                        Tag(text: badgeText, color: badgeColor)
+                        Toggle("允许 Localhost 环回", isOn: Binding(
+                            get: { entry.allowLocalhost ?? true },
+                            set: { value in
+                                store.perform(.workspaceSandbox(entry.name, nil, value), "已更新 Localhost 环回策略")
+                            }
+                        ))
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        Menu("L2 能力预设（\(presets.count)）") {
+                            ForEach(["pkg_js", "pkg_python", "pkg_rust_go", "xcode_swift", "metal_gpu", "chromium", "unreal"], id: \.self) { preset in
+                                Button {
+                                    var next = presets
+                                    if next.contains(preset) { next.remove(preset) } else { next.insert(preset) }
+                                    store.perform(.workspaceSandbox(entry.name, Array(next).sorted(), nil), "已更新 L2 能力预设")
+                                } label: {
+                                    if presets.contains(preset) {
+                                        Label(preset, systemImage: "checkmark")
+                                    } else {
+                                        Text(preset)
+                                    }
+                                }
+                            }
+                            if !presets.isEmpty {
+                                Divider()
+                                Button("清空全部预设", role: .destructive) {
+                                    store.perform(.workspaceSandbox(entry.name, [], nil), "已清空 L2 能力预设")
+                                }
+                            }
+                        }
+                        .fixedSize()
+                        Spacer()
+                    }
+                    Text("开启 Localhost 环回后允许访问本机 127.0.0.1 开发服务（含本机代理端口）。")
+                        .font(.caption2).foregroundStyle(.secondary)
+                    if !wsLeases.isEmpty {
+                        FlowLayoutLeases(store: store, leases: wsLeases)
+                    }
+                }
+            } else {
+                HStack(spacing: 10) {
+                    Toggle("允许 L0 只读沙箱执行", isOn: Binding(
+                        get: { entry.allowRoExec ?? false },
+                        set: { value in
+                            store.perform(.workspaceRoExec(entry.name, value), value ? "已开启 L0 只读沙箱执行" : "已关闭 L0 只读沙箱执行")
+                        }
+                    ))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    Text("开启后仅允许断网只读执行，禁止写入与提权。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                }
+            }
         }
         .alert("编辑显示名称", isPresented: $editing) {
             TextField("显示名称", text: $label)
@@ -178,5 +245,34 @@ private struct AddFolder: View {
             }
         }
         .padding(24).frame(width: 490)
+    }
+}
+
+private struct FlowLayoutLeases: View {
+    let store: BridgeStore
+    let leases: [SandboxLease]
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(leases) { lease in
+                    HStack(spacing: 4) {
+                        Tag(text: "\(lease.level) \(lease.scopeTitle)：\(lease.target)", color: lease.level == "L3" ? .red : .orange)
+                        TimelineView(.periodic(from: .now, by: 1)) { tick in
+                            let left = max(0, Int(lease.expiresAt - tick.date.timeIntervalSince1970))
+                            Text("\(left / 60)m\(left % 60)s")
+                                .font(.caption2).foregroundStyle(.secondary).monospacedDigit()
+                        }
+                        Button("撤销", systemImage: "xmark.circle.fill") {
+                            store.perform(.sandboxRevoke(lease.leaseId), "已撤销租约")
+                        }
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 6).padding(.vertical, 3)
+                    .background(.quaternary.opacity(0.35), in: Capsule())
+                }
+            }
+        }
     }
 }

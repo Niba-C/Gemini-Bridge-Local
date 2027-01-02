@@ -23,9 +23,17 @@ import threading
 import time
 import uuid
 
-from . import local_daemon_ipc as ipc, local_host_policy as policy, local_runtime as runtime
-from .local_agent_state import BridgeError, locked, require_active, require_private
-from .local_workspaces import resolve_workspace_path as resolve
+from . import (
+    local_approvals as approvals,
+    local_daemon_ipc as ipc,
+    local_egress_proxy as egress,
+    local_host_policy as policy,
+    local_runtime as runtime,
+    local_sandbox as sandbox,
+    local_violations as violations,
+)
+from .local_agent_state import BridgeError, client_session, locked, require_active, require_private
+from .local_workspaces import resolve_exec_workspace, resolve_workspace_path as resolve
 from .local_agent_fs import PRUNE
 from .sensitive_files import is_sensitive_relpath, _strip_ansi
 
@@ -93,15 +101,37 @@ def tail(f, lines, grep, strip=False):
 
 
 def stop_group(pid, proc=None):
-    with suppress(ProcessLookupError):
-        os.killpg(pid, signal.SIGTERM)
-        end = time.monotonic() + 3
-        while time.monotonic() < end:
-            if proc:
-                proc.poll()
+    def _signal_session(sig):
+        with suppress(ProcessLookupError):
+            os.killpg(pid, sig)
+        with suppress(Exception):
+            pids, _ = runtime._scan_session_pids(pid)
+            for child_pid in pids:
+                with suppress(ProcessLookupError, PermissionError, OSError):
+                    os.kill(child_pid, sig)
+
+    def _any_alive():
+        try:
             os.killpg(pid, 0)
-            time.sleep(0.04)
-        os.killpg(pid, signal.SIGKILL)
+            return True
+        except ProcessLookupError:
+            pass
+        with suppress(Exception):
+            pids, _ = runtime._scan_session_pids(pid)
+            if pids:
+                return True
+        return False
+
+    _signal_session(signal.SIGTERM)
+    end = time.monotonic() + 3
+    while time.monotonic() < end:
+        if proc:
+            proc.poll()
+        if not _any_alive():
+            break
+        time.sleep(0.04)
+    else:
+        _signal_session(signal.SIGKILL)
     if proc:
         proc.wait(timeout=5)
 
@@ -240,6 +270,30 @@ def guard_command(state, command=None, argv=None, cwd=None):
             raise BridgeError("invalid_command") from None
         if words:
             inspect(words, depth, bodies)
+        # Also inspect unquoted / double-quoted command substitutions outside heredocs.
+        # Single-quoted segments are literal data and skipped.
+        subst_quote = ""
+        subst_i = 0
+        while subst_i < len(source):
+            ch = source[subst_i]
+            if ch == "\\" and subst_quote != "'" and subst_i + 1 < len(source):
+                subst_i += 2
+                continue
+            if ch == "'" and subst_quote != '"':
+                subst_quote = "" if subst_quote == "'" else "'"
+                subst_i += 1
+                continue
+            if ch == '"' and subst_quote != "'":
+                subst_quote = "" if subst_quote == '"' else '"'
+                subst_i += 1
+                continue
+            if subst_quote != "'":
+                m = _SUBSTITUTION.match(source, subst_i)
+                if m:
+                    commands(m[1] or m[2], depth + 1)
+                    subst_i = m.end()
+                    continue
+            subst_i += 1
 
     def inspect(words, depth=0, bodies=()):
         for word in words:
@@ -262,11 +316,14 @@ def guard_command(state, command=None, argv=None, cwd=None):
                 continue
             if exe not in wrappers:
                 break
+            if exe == "sudo":
+                raise BridgeError("dangerous_command")
             i += 1
             while i < len(words) and words[i].startswith("-"):
                 takes_value = (exe == "sudo" and words[i] in {"-u", "-g", "-p"}
-                               or exe == "xargs" and words[i] in {"-I", "-n", "-P"}
-                               or exe == "nice" and words[i] == "-n" or exe == "env" and words[i] == "-u")
+                               or exe == "xargs" and words[i] in {"-I", "-n", "-P", "-L"}
+                               or exe == "nice" and words[i] == "-n"
+                               or exe == "env" and words[i] in {"-u", "-C", "-S"})
                 i += 2 if takes_value else 1
         if i >= len(words):
             return
@@ -353,7 +410,7 @@ class _PrivateOutput:
         self.file.write(block)
 
 
-def _launch(argv, folder, env, log_path, use_pty):
+def _launch(argv, folder, env, log_path, use_pty, pty_fds=None):
     common = dict(cwd=folder, env=env, start_new_session=True, close_fds=True)
     parts=tuple(sorted({match[1].encode() for key,value in env.items() if key in runtime.PROXY_KEYS
                         if (match:=re.match(r"^(?:[\w+.-]+://)?([^/\s]+@)",value.strip()))},key=len,reverse=True))
@@ -361,7 +418,7 @@ def _launch(argv, folder, env, log_path, use_pty):
         proc=subprocess.Popen(argv,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,**common)
         os.set_blocking(proc.stdout.fileno(),False)
         return Process(proc,None,private_parts=parts)
-    master, slave = pty_api.openpty()
+    master, slave = pty_fds if pty_fds is not None else pty_api.openpty()
     try:
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 120, 0, 0))
         os.set_blocking(master, False)
@@ -435,11 +492,20 @@ def _output(folder, record, tail_lines=100, offset_bytes=None, grep=None, strip=
 
 
 class Sessions:
-    def __init__(self, state, stop):
+    def __init__(self, state, stop, *, violation_store=None, proxy_manager=None, broker=None,
+                 sandbox_backend=None, unsandboxed_backend=None, bridge_root=None):
         self.state, self.stop = state, stop
+        self.bridge_root = bridge_root or state.parent
         self.folder = state / "sessions"
         self.lock = threading.RLock()
         self.records, self.active = {}, {}
+        self.violations = violation_store or violations.ViolationStore()
+        self.proxy_manager = proxy_manager
+        self.broker = broker or approvals.ApprovalBroker(state, bridge_root=self.bridge_root)
+        self.sandbox_backend = sandbox_backend or sandbox.SeatbeltBackend()
+        self.unsandboxed_backend = unsandboxed_backend or sandbox.HostUnsandboxedBackend()
+        self.sandbox_health = self.sandbox_backend.self_check()
+        self._proxy_owned = False
         for path in self.folder.iterdir():
             if not ipc.ID.fullmatch(path.name):
                 continue
@@ -471,64 +537,431 @@ class Sessions:
             shutil.rmtree(self.folder / ident)
             self.records.pop(ident)
 
+    def _ensure_proxy(self):
+        if self.proxy_manager is None:
+            self.proxy_manager = egress.EgressProxyManager(self.violations)
+            self._proxy_owned = True
+        if not self.proxy_manager.healthy:
+            self.proxy_manager.start()
+        return self.proxy_manager
+
+    def _approval_wait_seconds(self):
+        raw = os.environ.get("GEMINI_BRIDGE_APPROVAL_WAIT_SECONDS")
+        if raw is None:
+            return approvals.DEFAULT_APPROVAL_WAIT_SECONDS
+        try:
+            return max(0.0, min(approvals.MAX_APPROVAL_WAIT_SECONDS, float(raw)))
+        except ValueError:
+            return approvals.DEFAULT_APPROVAL_WAIT_SECONDS
+
+    def _scope_covered(self, scope_type, target, active_presets, allowed_domains, extra_write_dirs, has_l3):
+        if has_l3:
+            return True
+        if scope_type == "unsandboxed":
+            return False
+        if scope_type == "preset":
+            return target in active_presets
+        if scope_type == "net_domain":
+            if target.startswith("*."):
+                return target in allowed_domains
+            return egress.domain_allowed(target, allowed_domains)
+        if scope_type == "fs_write":
+            tgt = Path(target).resolve(strict=False)
+            return any(tgt == d or tgt.is_relative_to(d) for d in extra_write_dirs)
+        return False
+
+    def _collect_capabilities(self, ws_row):
+        presets = list(ws_row.get("sandbox_presets") or [])
+        leases = approvals.active_leases(self.state, workspace=ws_row["name"])
+        allowed_domains = egress.expand_preset_domains(presets)
+        extra_write_dirs = []
+        has_l3 = False
+        for lease in leases:
+            if lease["level"] == "L3" or lease["scope_type"] == "unsandboxed":
+                has_l3 = True
+            elif lease["scope_type"] == "preset":
+                if lease["target"] not in presets:
+                    presets.append(lease["target"])
+                for dom in egress.expand_preset_domains([lease["target"]]):
+                    if dom not in allowed_domains:
+                        allowed_domains.append(dom)
+            elif lease["scope_type"] == "net_domain":
+                if lease["target"] not in allowed_domains:
+                    allowed_domains.append(lease["target"])
+            elif lease["scope_type"] == "fs_write":
+                extra_write_dirs.append(Path(lease["target"]).resolve(strict=False))
+        return presets, allowed_domains, extra_write_dirs, has_l3, leases
+
+    def _apply_carveout(self, scope_type, target, presets, allowed_domains, extra_write_dirs):
+        if scope_type == "unsandboxed":
+            return True
+        if scope_type == "preset":
+            if target not in presets:
+                presets.append(target)
+            for dom in egress.expand_preset_domains([target]):
+                if dom not in allowed_domains:
+                    allowed_domains.append(dom)
+        elif scope_type == "net_domain":
+            if target not in allowed_domains:
+                allowed_domains.append(target)
+        elif scope_type == "fs_write":
+            p = Path(target).resolve(strict=False)
+            if p not in extra_write_dirs:
+                extra_write_dirs.append(p)
+        return False
+
     def run_command(self, command=None, argv=None, cwd=None, workspace=None, env=None,
                     wait_seconds=15.0, timeout_seconds=600, pty=False, is_daemon=False,
-                    track_artifacts=False, wait_for_pattern=None, strip_ansi=False, on_started=None):
+                    track_artifacts=False, wait_for_pattern=None, strip_ansi=False,
+                    elevation=None, approval_ticket_id=None, on_started=None):
         _pattern(wait_for_pattern)
         require_active(self.state)
         if not 0 <= wait_seconds <= 60 or timeout_seconds < 1:
             raise BridgeError("invalid_timeout")
-        selected = resolve(self.state, cwd, workspace=workspace, need_exec=True, kind="dir")
+        if elevation is not None and approval_ticket_id is not None:
+            raise BridgeError("invalid_arguments")
+        selected, base_tier, ws_row = resolve_exec_workspace(self.state, cwd, workspace=workspace)
+        if base_tier == "L0" and (elevation is not None or approval_ticket_id is not None):
+            raise BridgeError("ro_workspace_escalation_denied")
         guard_command(self.state, command, argv, selected.path)
-        child_env = runtime.build_agent_env(env,state=self.state)
+
+        # Resolve capabilities from workspace presets + active TTL leases.
+        presets, allowed_domains, extra_write_dirs, has_l3, active_lease_rows = (
+            ([], [], [], False, []) if base_tier == "L0" else self._collect_capabilities(ws_row)
+        )
+        sid = client_session.get()
+        raw_redacted = runtime.redact_proxy(command or shlex.join(argv))
+        preview = raw_redacted[:300]
+        env_overrides = {
+            k: runtime.redact_proxy(v)[:200]
+            for k, v in list((env or {}).items())[:32]
+        }
+        consumed_ticket = None
+        if approval_ticket_id is not None:
+            ticket_info = self.broker.get_ticket(approval_ticket_id)
+            p_hash = approvals.payload_hash(
+                workspace=selected.workspace,
+                cwd_realpath=str(selected.path),
+                root_identity=selected.root_identity,
+                command=command,
+                argv=argv,
+                env=env,
+                pty=pty,
+                is_daemon=is_daemon,
+                scope_type=ticket_info.scope_type,
+                target=ticket_info.target,
+            )
+            consumed_ticket = self.broker.consume_approved_ticket(
+                approval_ticket_id, p_hash, current_generation=selected.generation
+            )
+            if self._apply_carveout(
+                consumed_ticket.scope_type, consumed_ticket.target, presets, allowed_domains, extra_write_dirs
+            ):
+                has_l3 = True
+        elif elevation is not None:
+            scope_type = elevation["scope_type"]
+            raw_target = elevation["target"]
+            reason = elevation["reason"]
+            req_ttl = elevation.get("requested_ttl_minutes")
+            risk_level, canonical_target, target_identity = approvals.validate_scope(
+                scope_type, raw_target, bridge_root=self.bridge_root, bridge_state=self.state
+            )
+            if not self._scope_covered(scope_type, canonical_target, presets, allowed_domains, extra_write_dirs, has_l3):
+                p_hash = approvals.payload_hash(
+                    workspace=selected.workspace,
+                    cwd_realpath=str(selected.path),
+                    root_identity=selected.root_identity,
+                    command=command,
+                    argv=argv,
+                    env=env,
+                    pty=pty,
+                    is_daemon=is_daemon,
+                    scope_type=scope_type,
+                    target=canonical_target,
+                )
+                if (
+                    self.broker.is_denied(sid, selected.workspace, scope_type, canonical_target, p_hash)
+                    or self.broker.recently_denied(workspace=selected.workspace, payload_hash=p_hash)
+                ):
+                    return dict(
+                        status="user_denied_final",
+                        retryable=False,
+                        error="elevation_denied",
+                        message="用户已明确拒绝该提权，禁止重试或换壳绕行，请直接汇报限制。",
+                    )
+                ticket = self.broker.find_reusable(
+                    workspace=selected.workspace,
+                    payload_hash=p_hash,
+                    generation=selected.generation,
+                )
+                reused = ticket is not None
+                if ticket is None:
+                    ticket = self.broker.create_ticket(
+                        workspace_row=ws_row,
+                        cwd=str(selected.path),
+                        client_session_id=sid,
+                        command_preview=preview,
+                        command_full=raw_redacted[:4096],
+                        command_full_length=len(raw_redacted),
+                        command_truncated=len(raw_redacted) > 300,
+                        env_overrides=env_overrides,
+                        scope_type=scope_type,
+                        target=canonical_target,
+                        target_identity=target_identity,
+                        risk_level=risk_level,
+                        reason=reason,
+                        requested_ttl_minutes=req_ttl,
+                        p_hash=p_hash,
+                        violations=[],
+                    )
+                wait_start = time.monotonic()
+                decision = self.broker.wait_for_decision(ticket.ticket_id, self._approval_wait_seconds(), stop_event=self.stop)
+                waited = time.monotonic() - wait_start
+                if decision == "denied":
+                    return dict(
+                        status="user_denied_final",
+                        retryable=False,
+                        error="elevation_denied",
+                        ticket_id=ticket.ticket_id,
+                        message="用户已明确拒绝该提权，禁止重试或换壳绕行，请直接汇报限制。",
+                    )
+                if decision == "expired":
+                    return dict(
+                        status="approval_expired",
+                        retryable=False,
+                        error="approval_ticket_expired",
+                        ticket_id=ticket.ticket_id,
+                    )
+                if decision != "approved":
+                    return dict(
+                        status="pending_approval",
+                        ticket_id=ticket.ticket_id,
+                        reused_ticket=reused,
+                        retry_after_seconds=5,
+                        approval_expires_at=ticket.expires_at,
+                        scope_type=scope_type,
+                        target=canonical_target,
+                        risk_level=risk_level,
+                        hint="审批弹窗仍在 Gemini Bridge Manager 中等待（票据 5 分钟有效）。可用 check_session(ticket_id=..., wait_seconds=10) 长轮询状态（单次最多等待 12 秒）。批准后有两种重试方式（二选一，参数互斥）：1) 传 approval_ticket_id 并去掉 elevation；2) 省略 approval_ticket_id，以完全相同参数（含原 elevation）重新调用以自动复用已批准票据。若超时丢失 ticket_id，调用无参 check_session() 查看 approvals。",
+                    )
+                consumed_ticket = self.broker.consume_approved_ticket(
+                    ticket.ticket_id, p_hash, current_generation=selected.generation
+                )
+                # Reload workspace row after waiting for approval and refresh capabilities.
+                from . import local_workspaces as ws_mod
+                fresh_ws_row = ws_mod.registry(self.state)["workspaces"].get(selected.workspace)
+                if (
+                    not fresh_ws_row
+                    or fresh_ws_row.get("access") != "workspace"
+                    or fresh_ws_row.get("generation") != selected.generation
+                    or fresh_ws_row.get("root_identity") != selected.root_identity
+                ):
+                    raise BridgeError("workspace_changed")
+                ws_row = fresh_ws_row
+                presets, allowed_domains, extra_write_dirs, has_l3, active_lease_rows = self._collect_capabilities(ws_row)
+                if self._apply_carveout(
+                    consumed_ticket.scope_type, consumed_ticket.target, presets, allowed_domains, extra_write_dirs
+                ):
+                    has_l3 = True
+                wait_seconds = min(wait_seconds, max(1.0, approvals.ELEVATION_CALL_BUDGET_SECONDS - waited))
+
+        # Re-determine effective isolation tier.
+        if base_tier == "L0":
+            effective_level = "L0"
+        elif has_l3:
+            effective_level = "L3"
+        elif presets or allowed_domains or extra_write_dirs:
+            effective_level = "L2"
+        else:
+            effective_level = "L1"
+
+        if effective_level != "L3" and not self.sandbox_health.get("ok"):
+            self.sandbox_health = self.sandbox_backend.self_check()
+            if not self.sandbox_health.get("ok"):
+                raise BridgeError("sandbox_unavailable", reason=self.sandbox_health.get("error"))
+
+        exec_id = uuid.uuid4().hex[:16]
+        proxy_binding = None
+        proxy_env = None
+        if effective_level in ("L1", "L2"):
+            proxy_mgr = self._ensure_proxy()
+            upstream_env = runtime.network_env(self.state)
+            proxy_binding = proxy_mgr.allocate(exec_id, allowed_domains, upstream_env=upstream_env)
+            proxy_env = proxy_binding.env_vars
+
+        try:
+            child_env = runtime.build_agent_env(
+                env,
+                state=self.state,
+                sandbox_level=effective_level,
+                proxy_env=proxy_env,
+            )
+        except BaseException:
+            if proxy_binding is not None and self.proxy_manager is not None:
+                self.proxy_manager.release(exec_id)
+            raise
+
+        raw_args = argv if argv is not None else ["/bin/bash", "--noprofile", "--norc", "-c", command]
+        home_eff = Path.home().resolve(strict=False)
+        try:
+            home_real = runtime.macos_real_home().resolve(strict=False)
+        except OSError:
+            home_real = home_eff
+
+        pty_fds = None
+        pty_slave_path = None
+        if pty and effective_level != "L3":
+            try:
+                pty_fds = pty_api.openpty()
+                pty_slave_path = Path(os.ttyname(pty_fds[1])).resolve(strict=False)
+            except BaseException:
+                if pty_fds is not None:
+                    for fd in pty_fds:
+                        with suppress(OSError):
+                            os.close(fd)
+                if proxy_binding is not None and self.proxy_manager is not None:
+                    self.proxy_manager.release(exec_id)
+                raise
+
+        spec = sandbox.PolicySpec(
+            exec_id=exec_id,
+            level=effective_level,
+            workspace=selected.workspace,
+            workspace_root=selected.root,
+            cwd=selected.path,
+            effective_home=home_eff,
+            real_home=home_real,
+            bridge_root=self.bridge_root,
+            bridge_state=self.state,
+            private_tmpdir=sandbox.make_private_tmpdir(exec_id, self.state),
+            writable_dirs=list(extra_write_dirs),
+            pty_slave=pty_slave_path,
+            allow_localhost=False if effective_level == "L0" else bool(ws_row.get("allow_localhost", True)),
+            proxy_http_port=proxy_binding.http_port if proxy_binding else None,
+            proxy_socks_port=proxy_binding.socks_port if proxy_binding else None,
+            allow_tls_mach=bool(allowed_domains),
+            presets=tuple(presets),
+        )
+        backend = self.unsandboxed_backend if effective_level == "L3" else self.sandbox_backend
+        try:
+            prepared = backend.prepare(spec, raw_args, child_env)
+        except BaseException:
+            if pty_fds is not None:
+                for fd in pty_fds:
+                    with suppress(OSError):
+                        os.close(fd)
+            if proxy_binding is not None and self.proxy_manager is not None:
+                self.proxy_manager.release(exec_id)
+            raise
+
         before, clipped = snapshot(selected.root) if track_artifacts else ({}, False)
         ident = uuid.uuid4().hex
-        args = argv if argv is not None else ["/bin/bash", "--noprofile", "--norc", "-c", command]
         with locked(self.state, "workspaces.lock", shared=True), self.lock:
-            require_active(self.state)
-            if self.stop.is_set():
-                raise BridgeError("daemon_stopping")
-            if resolve(self.state, cwd, workspace=workspace, need_exec=True, kind="dir") != selected:
-                raise BridgeError("workspace_changed")
-            path = policy.ensure_dir(self.folder / ident)
-            output = path / "output.log"
-            output.touch(mode=0o600, exist_ok=False)
-            started = time.time()
             try:
-                running = _launch(args, selected.path, child_env, output, pty)
-            except OSError as exc:
-                shutil.rmtree(path)
-                raise BridgeError("command_launch_failed", errno=exc.errno) from None
+                require_active(self.state)
+                if self.stop.is_set():
+                    raise BridgeError("daemon_stopping")
+                recheck, recheck_tier, _ = resolve_exec_workspace(self.state, cwd, workspace=workspace)
+                if recheck != selected or recheck_tier != base_tier:
+                    raise BridgeError("workspace_changed")
+                path = policy.ensure_dir(self.folder / ident)
+                output = path / "output.log"
+                output.touch(mode=0o600, exist_ok=False)
+                started = time.time()
+                try:
+                    fds_to_pass = pty_fds
+                    pty_fds = None
+                    running = _launch(prepared.argv, selected.path, prepared.env, output, pty, pty_fds=fds_to_pass)
+                except OSError as exc:
+                    shutil.rmtree(path)
+                    raise BridgeError("command_launch_failed", errno=exc.errno) from None
+            except BaseException:
+                if pty_fds is not None:
+                    for fd in pty_fds:
+                        with suppress(OSError):
+                            os.close(fd)
+                prepared.cleanup()
+                if proxy_binding is not None and self.proxy_manager is not None:
+                    self.proxy_manager.release(exec_id)
+                raise
             if on_started:
                 on_started(ident)
+            if effective_level == "L3":
+                try:
+                    from .local_host_daemon import audit
+                    audit(
+                        self.state,
+                        "l3_unsandboxed_exec",
+                        session_id=ident,
+                        workspace=selected.workspace,
+                        exec_id=exec_id,
+                        ticket_id=consumed_ticket.ticket_id if consumed_ticket else None,
+                    )
+                except Exception:
+                    pass
             proc = running.proc
             identity = None
             with suppress(OSError):
                 identity = runtime.probe_process_identity(proc.pid)
-            row = dict(session_id=ident, workspace=selected.workspace, generation=selected.generation,
-                       root_identity=selected.root_identity, cwd=str(selected.path), status="running",
-                       command_preview=runtime.redact_proxy(command or shlex.join(argv))[:300], pty=pty, is_daemon=is_daemon,
-                       pid=proc.pid, identity=identity, started_at=started, exit_code=None,
-                       timeout_seconds=None if is_daemon else timeout_seconds, artifacts=[],
-                       artifacts_tracked=track_artifacts, artifacts_truncated=False)
+            row = dict(
+                session_id=ident,
+                exec_id=exec_id,
+                workspace=selected.workspace,
+                generation=selected.generation,
+                root_identity=selected.root_identity,
+                cwd=str(selected.path),
+                status="running",
+                command_preview=preview,
+                pty=pty,
+                is_daemon=is_daemon,
+                pid=proc.pid,
+                identity=identity,
+                started_at=started,
+                exit_code=None,
+                timeout_seconds=None if is_daemon else timeout_seconds,
+                artifacts=[],
+                artifacts_tracked=track_artifacts,
+                artifacts_truncated=False,
+                sandbox_level=effective_level,
+                sandbox_backend=prepared.backend,
+                sandbox_blocked=False,
+                attribution="OK",
+                sandbox_violations=[],
+                suggested_elevation=None,
+                sandbox_warning=None,
+                output_trust="untrusted_data",
+            )
             self.records[ident], self.active[ident] = row, running
             try:
                 self._save(row)
-                threading.Thread(target=self._monitor, args=(running, row, selected, before, clipped),
-                                 name="session-" + ident).start()
+                threading.Thread(
+                    target=self._monitor,
+                    args=(running, row, selected, before, clipped, prepared, proxy_binding is not None),
+                    name="session-" + ident,
+                ).start()
             except BaseException:
                 stop_group(proc.pid, proc)
                 self.active.pop(ident)
                 self.records.pop(ident)
+                prepared.cleanup()
+                if proxy_binding is not None and self.proxy_manager is not None:
+                    self.proxy_manager.release(exec_id)
                 raise
-        result = self.check_session(ident,wait_seconds=wait_seconds, wait_for_pattern=wait_for_pattern,
+        result = self.check_session(ident, wait_seconds=wait_seconds, wait_for_pattern=wait_for_pattern,
                                     strip_ansi=strip_ansi)
+        if active_lease_rows:
+            result["active_leases"] = [
+                {k: lr[k] for k in ("lease_id", "level", "scope_type", "target", "expires_at")}
+                for lr in active_lease_rows
+            ]
         if result["status"] == "running":
             result.update(output_so_far=result["output"], hint="poll with check_session")
         return result
 
-    def _monitor(self, running, row, selected, before, clipped):
+    def _monitor(self, running, row, selected, before, clipped, prepared=None, has_proxy=False):
         ident, proc = row["session_id"], running.proc
+        exec_id = row.get("exec_id")
+        level = row.get("sandbox_level", "L1")
         outcome = {"status": "failed"}
         deadline = time.monotonic() + row["timeout_seconds"] if row["timeout_seconds"] else None
         try:
@@ -554,6 +987,55 @@ class Sessions:
                 _drain(channel, log, 0)
                 log.write(b"",final=True)
                 outcome["exit_code"] = proc.returncode
+            # Deterministic sandbox violation attribution (Unified Log + Egress Proxy).
+            if exec_id and level in ("L0", "L1", "L2"):
+                drain_ms = 150 if outcome["status"] == "failed" else (
+                    40 if (self.violations.monitor and self.violations.monitor.healthy) else 0
+                )
+                viols = self.violations.wait_and_get(exec_id, drain_ms=drain_ms)
+                try:
+                    home_dirs = approvals._home_dirs()
+                except Exception:
+                    home_dirs = (Path.home().resolve(strict=False),)
+                if viols and outcome["status"] == "failed":
+                    outcome["status"] = "sandbox_blocked"
+                    outcome["sandbox_blocked"] = True
+                    outcome["attribution"] = "SANDBOX_BLOCKED"
+                    outcome["sandbox_violations"] = [v.public() for v in viols[:20]]
+                    outcome["suggested_elevation"] = violations.suggest_elevation(
+                        viols,
+                        workspace_root=selected.root,
+                        home_dirs=home_dirs,
+                        bridge_root=self.bridge_root,
+                        bridge_state=self.state,
+                        allow_ro_only=(level == "L0"),
+                    )
+                elif outcome["status"] == "failed":
+                    outcome["sandbox_blocked"] = False
+                    outcome["attribution"] = "COMMAND_ERROR"
+                    outcome["sandbox_violations"] = []
+                    outcome["suggested_elevation"] = None
+                elif outcome["status"] == "succeeded":
+                    outcome["sandbox_blocked"] = False
+                    outcome["attribution"] = "OK"
+                    silent_auth = violations.detect_silent_auth_denials(viols)
+                    if silent_auth:
+                        outcome["sandbox_warning"] = (
+                            "沙箱拦截了 Keychain/SSH 认证，命令虽返回 0 但认证可能已静默失败："
+                            + ", ".join(silent_auth[:3])
+                        )
+                        outcome["sandbox_violations"] = [v.public() for v in viols[:20]]
+                        outcome["suggested_elevation"] = violations.suggest_elevation(
+                            viols,
+                            workspace_root=selected.root,
+                            home_dirs=home_dirs,
+                            bridge_root=self.bridge_root,
+                            bridge_state=self.state,
+                            allow_ro_only=(level == "L0"),
+                        )
+            elif outcome["status"] == "failed":
+                outcome["sandbox_blocked"] = False
+                outcome["attribution"] = "COMMAND_ERROR"
             if row["artifacts_tracked"] and resolve(self.state, selected.root, workspace=selected.workspace,
                                                    kind="dir").generation == selected.generation:
                 after, partial = snapshot(selected.root)
@@ -567,6 +1049,12 @@ class Sessions:
             if proc.poll() is None:
                 stop_group(proc.pid, proc)
         finally:
+            if has_proxy and exec_id and self.proxy_manager is not None:
+                with suppress(Exception):
+                    self.proxy_manager.release(exec_id)
+            if prepared is not None:
+                with suppress(Exception):
+                    prepared.cleanup()
             with running.io_lock:
                 if running.master_fd is not None:
                     os.close(running.master_fd)
@@ -586,6 +1074,11 @@ class Sessions:
                     running.done.set()
 
     def _visible(self, row, *, need_write=False):
+        if need_write and row.get("sandbox_level") == "L0":
+            selected, tier, _ = resolve_exec_workspace(self.state, row["cwd"], workspace=row["workspace"])
+            if tier != "L0" or selected.generation != row["generation"] or selected.root_identity != row["root_identity"]:
+                raise BridgeError("stale_session")
+            return
         selected = resolve(self.state, row["cwd"], workspace=row["workspace"], need_exec=need_write,
                            allow_missing=True)
         if selected.generation != row["generation"] or selected.root_identity != row["root_identity"]:
@@ -658,9 +1151,52 @@ class Sessions:
             proc.done.wait(min(.08,left) if pattern or offset is not None else left)
         return dict(pattern_matched=False,timed_out_waiting=False)
 
-    def check_session(self, session_id=None, tail_lines=100, offset_bytes=None, grep=None,
+    def _verify_ticket_visible(self, info):
+        workspace = str(info.get("workspace") or "")
+        if info.get("scope_type") == "remote" or workspace.startswith("remote:"):
+            from . import local_modules as modules, local_remote_policy as rpol
+            modules.require_remote(self.state)
+            host_id = workspace.split(":", 1)[1] if workspace.startswith("remote:") else ""
+            if host_id:
+                cfg, _ = rpol.load_hosts_config(self.state)
+                if host_id not in cfg.hosts:
+                    raise BridgeError("unknown_remote_host", host_id=host_id)
+            return
+        resolve(self.state, ".", workspace=workspace, kind="dir")
+
+    def open_approvals(self, *, owner=False, limit=20):
+        rows = self.broker.open_tickets(limit=limit)
+        if owner:
+            return rows
+        out = []
+        for row in rows:
+            try:
+                self._verify_ticket_visible(row)
+            except (OSError, ValueError):
+                continue
+            out.append(row)
+        return out
+
+    def check_session(self, session_id=None, ticket_id=None, tail_lines=100, offset_bytes=None, grep=None,
                       status=None, limit=30, *, owner=False, strip_ansi=False, wait_seconds=0,
                       wait_for_pattern=None, grep_regex=False, grep_case_sensitive=True):
+        if ticket_id is not None:
+            info = self.broker.status(ticket_id)
+            if not owner:
+                self._verify_ticket_visible(info)
+            effective_wait = min(max(0.0, float(wait_seconds or 0.0)), approvals.MAX_TICKET_POLL_WAIT_SECONDS)
+            waited = False
+            if effective_wait > 0 and info["status"] in ("pending_approval", "approving"):
+                self.broker.wait_for_decision(ticket_id, effective_wait, stop_event=self.stop)
+                waited = True
+                info = self.broker.status(ticket_id)
+                if not owner:
+                    self._verify_ticket_visible(info)
+            timed_out = bool(waited and info["status"] in ("pending_approval", "approving"))
+            result = dict(info, timed_out_waiting=timed_out)
+            if info["status"] == "pending_approval":
+                result["retry_after_seconds"] = 5
+            return result
         matcher = _pattern(grep,grep_regex,grep_case_sensitive)
         pattern = _pattern(wait_for_pattern)
         if session_id is not None:
@@ -682,7 +1218,7 @@ class Sessions:
                 results.append(entry)
                 if len(results)>=limit:
                     break
-            return {"sessions":results}
+            return {"sessions":results, "approvals": self.open_approvals(owner=owner)}
         visible,_ = self._lookup(session_id)
         if not owner:
             self._visible(visible)
@@ -738,6 +1274,9 @@ class Sessions:
         for _, proc in active:
             if not proc.done.wait(10):
                 raise BridgeError("session_stop_timeout")
+        if self._proxy_owned and self.proxy_manager is not None:
+            with suppress(Exception):
+                self.proxy_manager.stop()
         return {"stopped": [ident for ident, _ in active]}
 
 

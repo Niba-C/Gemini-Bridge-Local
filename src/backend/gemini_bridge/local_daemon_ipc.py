@@ -87,11 +87,14 @@ def status(state, probe=False):
             try:
                 pong = DaemonClient(state).request("ping", {}, timeout=1.5)
                 channel = pong["transport"]
-                info.update(active_jobs=pong["active_jobs"],client_activity=pong.get("client_activity"))
+                info.update(active_jobs=pong["active_jobs"], client_activity=pong.get("client_activity"),
+                            sandbox=pong.get("sandbox"), remote=pong.get("remote"))
             except (OSError, ValueError, KeyError, RuntimeError):
                 channel = "none"
                 info = {}
-    return dict(alive=bool(info), client_activity=info.get("client_activity"), pid=info.get("pid"), version=info.get("version"),
+    return dict(alive=bool(info), client_activity=info.get("client_activity"), sandbox=info.get("sandbox"),
+                remote=info.get("remote"),
+                pid=info.get("pid"), version=info.get("version"),
                 active_jobs=info.get("active_jobs", 0), aqua_session=info.get("aqua_session"),
                 heartbeat_at=info.get("heartbeat_at"), channel=channel, transport_available=channel)
 
@@ -215,6 +218,8 @@ class Server:
         self.state, self.token, self.handler, self.stop = state, token, handler, stop
         self.queue = state / "daemon/queue"
         self.sock = socket_path(state)
+        self.ingress_pool = ThreadPoolExecutor(max_workers=8)
+        self.owner_pool = ThreadPoolExecutor(max_workers=8)
         self.pool = ThreadPoolExecutor(max_workers=24)
         self.listener = socket.socket(socket.AF_UNIX)
         ensure_dir(self.sock.parent)
@@ -278,13 +283,31 @@ class Server:
                 continue
             except OSError:
                 break
-            self.pool.submit(self.connection, conn)
+            self.ingress_pool.submit(self.connection, conn)
+
+    @staticmethod
+    def _is_priority_op(op):
+        return op == "ping" or (isinstance(op, str) and op.startswith("owner_"))
 
     def connection(self, conn):
-        with conn, suppress(OSError, ValueError, AttributeError):
+        hand_off = False
+        try:
             conn.settimeout(10)
-            if peer_uid(conn) == os.getuid():
-                send(conn, self.dispatch(receive(conn), "uds"))
+            if peer_uid(conn) != os.getuid():
+                return
+            req = receive(conn)
+            target_pool = self.owner_pool if self._is_priority_op(req.get("op")) else self.pool
+            def _handle():
+                with conn, suppress(OSError, ValueError, AttributeError):
+                    send(conn, self.dispatch(req, "uds"))
+            target_pool.submit(_handle)
+            hand_off = True
+        except (OSError, ValueError, AttributeError, RuntimeError):
+            pass
+        finally:
+            if not hand_off:
+                with suppress(OSError):
+                    conn.close()
 
     def respond(self, req):
         save(self.queue / "responses" / (req["id"] + ".json"), self.dispatch(req, "file_queue"))
@@ -300,7 +323,8 @@ class Server:
                     req = read(path, LIMIT)
                     path.unlink()
                     if ID.fullmatch(path.stem) and req.get("id") == path.stem:
-                        self.pool.submit(self.respond, req)
+                        target_pool = self.owner_pool if self._is_priority_op(req.get("op")) else self.pool
+                        target_pool.submit(self.respond, req)
                 except (ValueError, OSError, RecursionError):
                     with suppress(OSError):
                         path.unlink()
@@ -310,6 +334,8 @@ class Server:
         self.listener.close()
         for thread in self.threads:
             thread.join()
+        self.ingress_pool.shutdown(wait=True)
+        self.owner_pool.shutdown(wait=True)
         self.pool.shutdown(wait=True)
         self.sock.unlink(missing_ok=True)
         if self.sock.parent != self.state / "daemon":

@@ -52,6 +52,7 @@ def workspace_info(state, workspace=None, *, sessions=None):
                **snapshots.list_snapshots(state, limit=5, workspace=workspace))
     doc["sessions"] = sessions.check_session(status="running")["sessions"] if sessions else []
     doc["recent_sessions"] = sessions.recent(workspace) if sessions else []
+    doc["approvals"] = sessions.open_approvals() if sessions else []
     chosen = workspace or doc.get("default")
     for row in doc["workspaces"]:
         if row["name"] == chosen or len(doc["workspaces"]) == 1:
@@ -406,7 +407,7 @@ def git_read(state, action, path=None, workspace=None, args=None, max_bytes=1310
     repo = folder
     while repo != selected.root and not os.path.lexists(repo / ".git"):
         repo = repo.parent
-    if not runtime.checked_gitdir(repo):
+    if not runtime.checked_gitdir(repo, workspace_root=selected.root):
         raise BridgeError("git_repository_required")
     argv,env = runtime.git_command(repo)
     try:

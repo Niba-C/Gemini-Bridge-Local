@@ -18,6 +18,7 @@ from .sensitive_files import is_sensitive_relpath
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 ACCESS = ("read_only", "read_write", "workspace")
+SANDBOX_PRESETS = ("pkg_js", "pkg_python", "pkg_rust_go", "xcode_swift", "metal_gpu", "chromium", "unreal")
 
 
 @dataclass(frozen=True)
@@ -58,6 +59,14 @@ def registry(state):
         if (not NAME.fullmatch(name) or item.get("name") != name or item.get("access") not in ACCESS
                 or not Path(item["root"]).is_absolute() or not item.get("root_identity")):
             raise BridgeError("invalid_workspace_registry")
+        if "allow_ro_exec" in item and type(item["allow_ro_exec"]) is not bool:
+            raise BridgeError("invalid_workspace_registry")
+        if "allow_localhost" in item and type(item["allow_localhost"]) is not bool:
+            raise BridgeError("invalid_workspace_registry")
+        if "sandbox_presets" in item:
+            presets = item["sandbox_presets"]
+            if (not isinstance(presets, list) or any(not isinstance(p, str) or p not in SANDBOX_PRESETS for p in presets)):
+                raise BridgeError("invalid_workspace_registry")
         until = item.get("expires_at")
         if until is not None:
             revert = item.get("revert_access") or "read_only"
@@ -117,6 +126,7 @@ def _entry(state, entries, name, path, access, label=""):
         raise BridgeError("workspace_root_exists")
     return dict(name=name, root=str(root), root_identity=ident, generation=uuid.uuid4().hex,
                 access=access, added_at=time.time(), expires_at=None, revert_access=None,
+                allow_ro_exec=False, sandbox_presets=[], allow_localhost=True,
                 label=_label(label or "".join(c for c in root.name if unicodedata.category(c)!="Cc")[:128]))
 
 
@@ -138,7 +148,8 @@ def add_workspace(state, path, *, name=None, access="read_only", default=False, 
 
 
 def update_workspace(state, action, name, access=None, *, ttl_minutes=None, revert_access=None,
-                     label=None, new_path=None):
+                     label=None, new_path=None, allow_ro_exec=None, sandbox_presets=None,
+                     allow_localhost=None):
     with locked(state, "workspaces.lock"):
         doc = registry(state)
         entries = doc["workspaces"]
@@ -163,6 +174,20 @@ def update_workspace(state, action, name, access=None, *, ttl_minutes=None, reve
             elif revert_access is not None:
                 raise BridgeError("ttl_required")
             entries[name].update(access=access, expires_at=expires, revert_access=revert_access)
+        elif action == "set-ro-exec":
+            if type(allow_ro_exec) is not bool:
+                raise BridgeError("invalid_workspace_action")
+            entries[name]["allow_ro_exec"] = allow_ro_exec
+        elif action == "set-sandbox":
+            if sandbox_presets is not None:
+                if (not isinstance(sandbox_presets, list) or
+                        any(not isinstance(p, str) or p not in SANDBOX_PRESETS for p in sandbox_presets)):
+                    raise BridgeError("invalid_sandbox_preset")
+                entries[name]["sandbox_presets"] = list(dict.fromkeys(sandbox_presets))
+            if allow_localhost is not None:
+                if type(allow_localhost) is not bool:
+                    raise BridgeError("invalid_workspace_action")
+                entries[name]["allow_localhost"] = allow_localhost
         elif action == "set-label":
             entries[name]["label"] = _label(label)
         elif action == "rebind":
@@ -339,7 +364,23 @@ def import_from_v090(state, v090_prefix_path):
     return {"imported": list(projects), "default": doc["default"]}
 
 
-def v100_workspaces(prefix):
+def resolve_exec_workspace(state, path, *, workspace=None) -> tuple[ResolvedPath, str, dict]:
+    """Resolve cwd for run_command and determine baseline sandbox tier (L0 or L1)."""
+    selected = resolve_workspace_path(state, path, workspace=workspace, need_write=False,
+                                      need_exec=False, allow_dir=True, kind="dir")
+    doc = registry(state)
+    row = dict(doc["workspaces"][selected.workspace])
+    if selected.access == "workspace":
+        selected = resolve_workspace_path(state, path, workspace=workspace, need_exec=True, kind="dir")
+        return selected, "L1", row
+    if row.get("allow_ro_exec") is True:
+        return selected, "L0", row
+    if selected.access == "read_only":
+        raise BridgeError("workspace_read_only", workspace=selected.workspace)
+    raise BridgeError("workspace_exec_disabled", workspace=selected.workspace)
+
+
+def _versioned_workspaces(prefix, expected_version):
     base = Path(prefix).expanduser().resolve(strict=True) / "state"
     if base.is_symlink() or not base.is_dir():
         raise BridgeError("invalid_legacy_prefix")
@@ -353,7 +394,7 @@ def v100_workspaces(prefix):
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as f:
             docs.append(json.load(f))
     mode, registry_doc = docs
-    if mode.get("version") != "1.0.0":
+    if mode.get("version") != expected_version:
         raise BridgeError("wrong_legacy_version")
     if (registry_doc.get("installation") != mode.get("installation") or
             not isinstance(registry_doc.get("workspaces"), dict)):
@@ -361,20 +402,57 @@ def v100_workspaces(prefix):
     return registry_doc["workspaces"], registry_doc.get("default")
 
 
-def plan_v100(state, entries, prefix):
+def v100_workspaces(prefix):
+    return _versioned_workspaces(prefix, "1.0.0")
+
+
+def v110_workspaces(prefix):
+    return _versioned_workspaces(prefix, "1.1.0")
+
+
+def v120_workspaces(prefix):
+    return _versioned_workspaces(prefix, "1.2.0")
+
+
+def _plan_versioned(state, entries, prefix, expected_version):
     """Validate a complete copy before installation or registry publication."""
-    projects, selected = v100_workspaces(prefix)
+    projects, selected = _versioned_workspaces(prefix, expected_version)
     if selected is not None and selected not in projects:
         raise BridgeError("invalid_legacy_default")
     for name, item in projects.items():
         if not isinstance(item,dict) or item.get("name", name)!=name or not Path(item["root"]).is_absolute():
             raise BridgeError("invalid_legacy_root")
-        row = _entry(state, entries, name, item["root"], item["access"], item.get("label",""))
+        if item.get("expires_at") is not None:
+            revert = item.get("revert_access")
+            effective_access = revert if revert in ("read_only", "read_write", "workspace") else "read_only"
+        else:
+            effective_access = item["access"]
+        row = _entry(state, entries, name, item["root"], effective_access, item.get("label",""))
         if not storage.same_workspace_identity(
                 item.get("root_identity"), Path(row["root"]), allow_list=False, allow_legacy_dev=True):
             raise BridgeError("workspace_root_changed",workspace=name)
+        if expected_version == "1.2.0":
+            if type(item.get("allow_ro_exec")) is bool:
+                row["allow_ro_exec"] = item["allow_ro_exec"]
+            if type(item.get("allow_localhost")) is bool:
+                row["allow_localhost"] = item["allow_localhost"]
+            presets = item.get("sandbox_presets")
+            if isinstance(presets, list) and all(isinstance(p, str) and p in SANDBOX_PRESETS for p in presets):
+                row["sandbox_presets"] = list(dict.fromkeys(presets))
         entries[name]=row
     return list(projects),selected
+
+
+def plan_v100(state, entries, prefix):
+    return _plan_versioned(state, entries, prefix, "1.0.0")
+
+
+def plan_v110(state, entries, prefix):
+    return _plan_versioned(state, entries, prefix, "1.1.0")
+
+
+def plan_v120(state, entries, prefix):
+    return _plan_versioned(state, entries, prefix, "1.2.0")
 
 
 def import_from_v100(state, v100_prefix_path):
@@ -382,6 +460,28 @@ def import_from_v100(state, v100_prefix_path):
         doc = registry(state)
         entries = doc["workspaces"]
         projects, selected = plan_v100(state, entries, v100_prefix_path)
+        if selected or len(entries)==len(projects):
+            doc["default"] = selected
+        storage.save(state / "workspaces.json", doc)
+    return {"imported":list(projects), "default":doc["default"]}
+
+
+def import_from_v110(state, v110_prefix_path):
+    with locked(state, "workspaces.lock"):
+        doc = registry(state)
+        entries = doc["workspaces"]
+        projects, selected = plan_v110(state, entries, v110_prefix_path)
+        if selected or len(entries)==len(projects):
+            doc["default"] = selected
+        storage.save(state / "workspaces.json", doc)
+    return {"imported":list(projects), "default":doc["default"]}
+
+
+def import_from_v120(state, v120_prefix_path):
+    with locked(state, "workspaces.lock"):
+        doc = registry(state)
+        entries = doc["workspaces"]
+        projects, selected = plan_v120(state, entries, v120_prefix_path)
         if selected or len(entries)==len(projects):
             doc["default"] = selected
         storage.save(state / "workspaces.json", doc)

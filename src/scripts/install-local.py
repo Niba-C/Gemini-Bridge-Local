@@ -1,4 +1,4 @@
-"""Install Gemini Bridge Local 1.1.0 (offline host agent)."""
+"""Install Gemini Bridge Local 1.3.0 (offline host agent)."""
 import argparse
 import ast
 import ctypes
@@ -17,9 +17,11 @@ import tempfile
 from contextlib import contextmanager
 
 HERE = Path(__file__).resolve().parent
-LOCAL_VERSION = "1.1.0"
+LOCAL_VERSION = "1.3.0"
 MARKER = f"gemini-bridge-local/{LOCAL_VERSION}/1\n"
 LEGACY_DEFAULTS = {
+    "gemini-bridge-local-v1.2.0",
+    "gemini-bridge-local-v1.1.0",
     "gemini-bridge-local-v1.0.0",
     "gemini-bridge-local-v0.1.1",
     "gemini-bridge-local-v0.2.0",
@@ -102,14 +104,14 @@ def offline_env():
     if offline.is_dir():
         sys.path.insert(0, str(HERE))
         from offline_cache import unpack
-        with tempfile.TemporaryDirectory(prefix="gb110-offline-") as folder:
+        with tempfile.TemporaryDirectory(prefix="gb130-offline-") as folder:
             cache = Path(folder).resolve()
             unpack(offline, cache)
             yield dict(env, UV_CACHE_DIR=str(cache))
     elif "UV_CACHE_DIR" in env:
         yield env
     else:
-        with tempfile.TemporaryDirectory(prefix="gb110-dev-cache-") as folder:
+        with tempfile.TemporaryDirectory(prefix="gb130-dev-cache-") as folder:
             cache = Path(folder)/"cache"
             shutil.copytree(HERE.parents[1]/"vendor/uv-offline-cache", cache, symlinks=True)
             yield dict(env, UV_CACHE_DIR=str(cache))

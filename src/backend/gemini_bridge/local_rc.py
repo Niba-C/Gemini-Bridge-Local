@@ -13,8 +13,20 @@ from . import local_daemon_ipc as ipc, local_agent_state as private, local_host_
 ROOT = Path(sys.prefix).parent
 STATE = ROOT / "state"
 ENABLED = STATE / "enabled"
-LOCAL_VERSION = "1.1.0"
+LOCAL_VERSION = "1.3.0"
 MARKER = f"gemini-bridge-local/{LOCAL_VERSION}/1\n"
+
+
+def _split_csv_arg(values: list[str] | None) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in values or []:
+        for part in str(item).replace("，", ",").split(","):
+            val = part.strip()
+            if val and val not in seen:
+                seen.add(val)
+                out.append(val)
+    return out
 
 
 def install_mode():
@@ -59,7 +71,7 @@ def enabled(mode=None):
 
 
 def parser():
-    cli = argparse.ArgumentParser(prog="bridge", description="Gemini Bridge Local 1.1.0 · offline owner controls")
+    cli = argparse.ArgumentParser(prog="bridge", description="Gemini Bridge Local 1.3.0 · offline owner controls")
     cli.add_argument("--json", action="store_true", help="All commands emit JSON. The flag is optional.")
     commands = cli.add_subparsers(dest="command", required=True)
     for name in ("doctor", "pause", "resume", "pause-status", "module-status", "client-config",
@@ -87,10 +99,85 @@ def parser():
     rebind = sub.add_parser("rebind")
     rebind.add_argument("name")
     rebind.add_argument("new_path",type=Path,nargs="?")
-    for name in ("import-v090","import-v100"):
+    ro_exec = sub.add_parser("set-ro-exec")
+    ro_exec.add_argument("name")
+    ro_exec.add_argument("enabled", choices=["on", "off"])
+    sb_cfg = sub.add_parser("set-sandbox")
+    sb_cfg.add_argument("name")
+    sb_cfg.add_argument("--preset", action="append", choices=["pkg_js", "pkg_python", "pkg_rust_go", "xcode_swift", "metal_gpu", "chromium", "unreal"])
+    sb_cfg.add_argument("--clear-presets", action="store_true")
+    sb_cfg.add_argument("--allow-localhost", choices=["on", "off"])
+    for name in ("import-v090","import-v100","import-v110","import-v120"):
         migrate = commands.add_parser(name)
         migrate.add_argument("prefix", type=Path)
         migrate.add_argument("--enable-dcc-3d", action="store_true")
+    rem_cmd = commands.add_parser("remote").add_subparsers(dest="action", required=True)
+    rem_cmd.add_parser("status").add_argument("--heartbeat", action="store_true")
+    rem_cmd.add_parser("list").add_argument("--heartbeat", action="store_true")
+    r_kg = rem_cmd.add_parser("keygen")
+    r_kg.add_argument("host_id")
+    r_kg.add_argument("--overwrite", action="store_true")
+    r_is = rem_cmd.add_parser("init-script")
+    r_is.add_argument("host_id")
+    r_is.add_argument("--os", dest="os_family", required=True, choices=["windows", "linux"])
+    r_is.add_argument("--cidr", action="append", required=True)
+    r_is.add_argument("--preset", default="comfyui_blender", choices=["comfyui_blender", "generic_compute", "sftp_only"])
+    r_is.add_argument("--exchange-dir")
+    r_is.add_argument("--comfy-port", type=int, default=8188)
+    r_is.add_argument("--worker-user", default="ai_worker")
+    r_is.add_argument("--sftp-user", default="ai_sftp")
+    r_is.add_argument("--allow-admin-user", action="append", default=[])
+    r_is.add_argument("--no-keep-current-user", action="store_true")
+    r_pair = rem_cmd.add_parser("pair")
+    r_pair.add_argument("pairing_code")
+    r_pair.add_argument("--cidr", action="append", required=True)
+    r_pair.add_argument("--host-id")
+    r_pair.add_argument("--display-name")
+    r_pair.add_argument("--preset", choices=["comfyui_blender", "generic_compute", "sftp_only"])
+    r_add = rem_cmd.add_parser("add-json")
+    r_add.add_argument("host_id")
+    r_add.add_argument("--stdin-json", action="store_true", required=True)
+    r_rm = rem_cmd.add_parser("remove")
+    r_rm.add_argument("host_id")
+    r_rm.add_argument("--delete-keys", action="store_true")
+    r_test = rem_cmd.add_parser("test")
+    r_test.add_argument("host_id")
+    r_lock = rem_cmd.add_parser("lock")
+    r_lock.add_argument("host_id")
+    r_lock.add_argument("--reason", default="owner_locked")
+    rem_cmd.add_parser("unlock").add_argument("host_id")
+    r_kill = rem_cmd.add_parser("kill")
+    r_kill.add_argument("--host-id")
+    r_grant = rem_cmd.add_parser("grant")
+    r_grant.add_argument("host_id")
+    r_grant.add_argument("--target", required=True)
+    r_grant.add_argument("--ttl-minutes", type=int, required=True)
+    r_aud = rem_cmd.add_parser("audit")
+    r_aud.add_argument("--limit", type=int, default=50)
+    r_aud.add_argument("--verify", action="store_true")
+    sb_cmd = commands.add_parser("sandbox").add_subparsers(dest="action", required=True)
+    sb_cmd.add_parser("status")
+    sb_leases = sb_cmd.add_parser("leases")
+    sb_leases.add_argument("--workspace")
+    sb_grant = sb_cmd.add_parser("grant")
+    sb_grant.add_argument("workspace")
+    sb_grant.add_argument("--scope-type", required=True, choices=["preset", "net_domain", "fs_write", "unsandboxed"])
+    sb_grant.add_argument("--target", required=True)
+    sb_grant.add_argument("--ttl-minutes", required=True, type=int)
+    sb_cmd.add_parser("revoke").add_argument("lease_id")
+    sb_revall = sb_cmd.add_parser("revoke-all")
+    sb_revall.add_argument("--level", choices=["L2", "L3", "REMOTE"])
+    ap_cmd = commands.add_parser("approval").add_subparsers(dest="action", required=True)
+    ap_list = ap_cmd.add_parser("list")
+    ap_list.add_argument("--pending-only", action="store_true")
+    ap_list.add_argument("--heartbeat", action="store_true")
+    ap_ok = ap_cmd.add_parser("approve")
+    ap_ok.add_argument("ticket_id")
+    ap_ok.add_argument("--mode", default="once", choices=["once", "lease"])
+    ap_ok.add_argument("--ttl-minutes", type=int)
+    ap_no = ap_cmd.add_parser("deny")
+    ap_no.add_argument("ticket_id")
+    ap_no.add_argument("--no-lock-session", action="store_true")
     commands.add_parser("activity").add_argument("--limit",type=int,default=50)
     net = commands.add_parser("network-env").add_subparsers(dest="action", required=True)
     net.add_parser("show")
@@ -154,19 +241,67 @@ def parser():
 
 
 def doctor():
-    from . import local_modules, local_workspaces as ws, local_snapshots as snapshots, local_dcc_bridge as dcc
+    from . import local_modules, local_workspaces as ws, local_snapshots as snapshots, local_dcc_bridge as dcc, local_approvals as approvals
     doc = ws.registry(STATE)
     daemon = ipc.status(STATE, probe=True)
     paused = private.pause_status(STATE)["paused"]
     modules = local_modules.modules(STATE)
     active = daemon["active_jobs"]
     from .local_runtime import network_env
+    leases = approvals.active_leases(STATE)
+    sb_live = daemon.get("sandbox") if isinstance(daemon.get("sandbox"), dict) else {}
+    rem_live = daemon.get("remote") if isinstance(daemon.get("remote"), dict) else {}
+    from . import local_remote_policy as rpol
+    if rem_live:
+        remote_info = dict(
+            enabled=bool(modules.get("remote")),
+            host_count=int(rem_live.get("host_count", 0)),
+            enabled_hosts=int(rem_live.get("enabled_hosts", 0)),
+            locked_hosts=list(rem_live.get("locked_hosts") or []),
+            active_jobs=int(rem_live.get("active_jobs", 0)),
+            active_remote_leases=int(rem_live.get("active_remote_leases", 0)),
+            manager_online=bool(rem_live.get("manager_online", False)),
+            fail_closed_when_manager_offline=bool(rem_live.get("fail_closed_when_manager_offline", True)),
+        )
+    else:
+        try:
+            rcfg, _ = rpol.load_hosts_config(STATE)
+            locks = rpol.load_locks_doc(STATE).get("locked_hosts", {})
+            remote_info = dict(
+                enabled=bool(modules.get("remote")),
+                host_count=len(rcfg.hosts),
+                enabled_hosts=sum(1 for h in rcfg.hosts.values() if h.enabled),
+                locked_hosts=sorted(locks.keys()),
+                active_jobs=0,
+                active_remote_leases=sum(1 for l in leases if l.get("scope_type") == "remote"),
+                manager_online=False,
+                fail_closed_when_manager_offline=rcfg.security_defaults.fail_closed_when_manager_offline,
+            )
+        except Exception:
+            remote_info = dict(
+                enabled=bool(modules.get("remote")), host_count=0, enabled_hosts=0,
+                locked_hosts=[], active_jobs=0, active_remote_leases=0,
+                manager_online=False, fail_closed_when_manager_offline=True,
+            )
+    sandbox_info = dict(
+        backend=sb_live.get("backend", "seatbelt"),
+        seatbelt_ok=bool(sb_live.get("seatbelt_ok", False)) if daemon["alive"] else False,
+        log_stream_ok=bool(sb_live.get("log_stream_ok", False)) if daemon["alive"] else False,
+        proxy_ok=bool(sb_live.get("proxy_ok", False)) if daemon["alive"] else False,
+        pending_approvals=int(sb_live.get("pending_approvals", 0)) if daemon["alive"] else 0,
+        active_leases=len(leases),
+        active_l3_leases=sum(1 for l in leases if l.get("level") == "L3"),
+    )
     return dict(version=LOCAL_VERSION, enabled=enabled(), ready=bool(enabled() and daemon["alive"] and
                 not paused and doc["workspaces"]), daemon=daemon, paused=paused,
                 workspace_count=len(doc["workspaces"]), default=doc["default"], modules=modules,
+                sandbox=sandbox_info, remote=remote_info,
                 client_activity=daemon.get("client_activity") or dict(last_seen_at=None,last_tool=None,recent_count=0),
                 network_env_keys=sorted(network_env(STATE)),
-                workspaces=[dict(name=r["name"],access=r["access"],expires_at=r.get("expires_at"))
+                workspaces=[dict(name=r["name"],access=r["access"],expires_at=r.get("expires_at"),
+                                 allow_ro_exec=bool(r.get("allow_ro_exec", False)),
+                                 sandbox_presets=list(r.get("sandbox_presets") or []),
+                                 allow_localhost=bool(r.get("allow_localhost", True)))
                             for r in doc["workspaces"].values()],
                 active_sessions=active, snapshot_quota=snapshots.list_snapshots(STATE, 0)["quota"],
                 dcc_sessions=len(dcc.list_sessions(clean=False)["sessions"]) if modules["dcc_3d"] else 0)
@@ -174,7 +309,7 @@ def doctor():
 
 def client_config():
     path = str(ROOT / "gemini")
-    return {"gemini": path, "claude_desktop": {"mcpServers": {"gemini-bridge-local-v110": {
+    return {"gemini": path, "claude_desktop": {"mcpServers": {"gemini-bridge-local-v130": {
             "command": path, "args": []}}}}
 
 
@@ -228,17 +363,170 @@ def owner(args):
     if cmd in ("workspace", "workspaces"):
         if action == "add":
             return ws.add_workspace(STATE, args.path, name=args.name, access=args.access, default=args.default,label=args.label)
+        if action == "set-ro-exec":
+            ws.update_workspace(STATE, action, args.name, allow_ro_exec=(args.enabled == "on"))
+            return ws.list_workspaces(STATE, detail=False)
+        if action == "set-sandbox":
+            presets = [] if args.clear_presets else (list(args.preset) if args.preset is not None else None)
+            localhost = None if args.allow_localhost is None else (args.allow_localhost == "on")
+            ws.update_workspace(STATE, action, args.name, sandbox_presets=presets, allow_localhost=localhost)
+            return ws.list_workspaces(STATE, detail=False)
         if action not in ("list", None):
             result=ws.update_workspace(STATE, action, args.name, getattr(args, "access", None),
                     **{k:getattr(args,k,None) for k in ("ttl_minutes","revert_access","new_path","label")})
             if "hint" in result:
                 return dict(ws.list_workspaces(STATE),hint=result["hint"])
         return ws.list_workspaces(STATE, detail=getattr(args, "detail", False))
-    if cmd in ("import-v090","import-v100"):
-        result = (ws.import_from_v090 if cmd=="import-v090" else ws.import_from_v100)(STATE,args.prefix)
+    if cmd in ("import-v090","import-v100","import-v110","import-v120"):
+        importer = {"import-v090": ws.import_from_v090, "import-v100": ws.import_from_v100,
+                    "import-v110": ws.import_from_v110, "import-v120": ws.import_from_v120}[cmd]
+        result = importer(STATE,args.prefix)
         if args.enable_dcc_3d:
             result["modules"] = local_modules.set_module(STATE, "dcc_3d", True)
         return result
+    if cmd == "remote":
+        from . import local_remote as rem, local_remote_policy as rpol, local_approvals as approvals
+        if action in ("status", "list"):
+            if ipc.is_daemon_alive(STATE):
+                return ipc.DaemonClient(STATE).request("owner_remote_status", dict(heartbeat=bool(args.heartbeat)))
+            cfg, hashes = rpol.load_hosts_config(STATE)
+            locks = rpol.load_locks_doc(STATE).get("locked_hosts", {})
+            leases = approvals.active_leases(STATE, scope_type="remote")
+            rows = []
+            for hid, h in sorted(cfg.hosts.items()):
+                h_leases = [l for l in leases if str(l.get("target", "")).startswith(hid + ":")]
+                rows.append(dict(
+                    host_id=hid, display_name=h.display_name, os_family=h.os_family,
+                    enabled=h.enabled, locked=hid in locks, lock_reason=locks.get(hid, {}).get("reason"),
+                    addresses=list(h.addresses), allowed_cidrs=list(h.allowed_cidrs), port=h.port,
+                    host_key_sha256=h.host_key_sha256, config_sha256=hashes[hid][:16],
+                    profiles=[p for p in ("worker", "sftp") if getattr(h.key_profiles, p) is not None],
+                    roots={k: {"access": v.access, "allowed_extensions": v.allowed_extensions}
+                           for k, v in h.allowed_remote_paths.items()},
+                    services={k: {"profile": v.profile, "port": v.remote_port} for k, v in h.http_services.items()},
+                    templates={k: {"description": v.description} for k, v in h.task_templates.items()},
+                    active_leases=len(h_leases),
+                ))
+            return dict(hosts=rows, summary=dict(
+                host_count=len(cfg.hosts),
+                enabled_hosts=sum(1 for h in cfg.hosts.values() if h.enabled),
+                locked_hosts=sorted(locks.keys()),
+                active_jobs=0,
+                active_remote_leases=len(leases),
+                manager_online=False,
+                fail_closed_when_manager_offline=cfg.security_defaults.fail_closed_when_manager_offline,
+            ))
+        if action == "keygen":
+            return rem.generate_host_keys(STATE, args.host_id, overwrite=args.overwrite)
+        if action == "init-script":
+            return rem.init_pairing_script(
+                STATE, host_id=args.host_id, os_family=args.os_family,
+                allowed_cidrs=_split_csv_arg(args.cidr), preset=args.preset,
+                exchange_dir=args.exchange_dir, comfy_port=args.comfy_port,
+                worker_user=args.worker_user, sftp_user=args.sftp_user,
+                allow_admin_users=_split_csv_arg(args.allow_admin_user) or None,
+                keep_current_user=not args.no_keep_current_user,
+            )
+        if action == "pair":
+            return rem.pair_host_from_code(
+                STATE, args.pairing_code, allowed_cidrs=_split_csv_arg(args.cidr),
+                display_name=args.display_name, host_id_override=args.host_id,
+                preset_override=args.preset,
+            )
+        if action == "add-json":
+            raw_obj = json.loads(sys.stdin.read(262144))
+            hcfg = rpol.RemoteHostConfig.model_validate(raw_obj, strict=True)
+            with private.locked(STATE, "remote/remote.lock"):
+                cfg, _ = rpol.load_hosts_config(STATE)
+                cfg.hosts[args.host_id] = hcfg
+                hashes = rpol.save_hosts_config(STATE, cfg)
+            return dict(host_id=args.host_id, config_sha256=hashes[args.host_id][:16])
+        if action == "remove":
+            if ipc.is_daemon_alive(STATE):
+                return ipc.DaemonClient(STATE).request("owner_remote_remove", dict(host_id=args.host_id, delete_keys=bool(args.delete_keys)))
+            return rem.remove_host_config(STATE, args.host_id, delete_keys=args.delete_keys)
+        if action == "test":
+            return ipc.DaemonClient(STATE).request("owner_remote_test", dict(host_id=args.host_id), timeout=30)
+        if action == "lock":
+            if ipc.is_daemon_alive(STATE):
+                return ipc.DaemonClient(STATE).request("owner_remote_lock", dict(host_id=args.host_id, reason=args.reason))
+            with private.locked(STATE, "remote/remote.lock"):
+                doc = rpol.load_locks_doc(STATE)
+                doc["locked_hosts"][args.host_id] = {"locked_at": __import__("time").time(), "reason": args.reason[:200]}
+                rpol.save_locks_doc(STATE, doc)
+            approvals.revoke_remote_leases(STATE, host_id=args.host_id)
+            return dict(host_id=args.host_id, locked=True)
+        if action == "unlock":
+            if ipc.is_daemon_alive(STATE):
+                return ipc.DaemonClient(STATE).request("owner_remote_unlock", dict(host_id=args.host_id))
+            with private.locked(STATE, "remote/remote.lock"):
+                doc = rpol.load_locks_doc(STATE)
+                doc["locked_hosts"].pop(args.host_id, None)
+                rpol.save_locks_doc(STATE, doc)
+            return dict(host_id=args.host_id, locked=False)
+        if action == "kill":
+            if ipc.is_daemon_alive(STATE):
+                return ipc.DaemonClient(STATE).request("owner_remote_kill", dict(host_id=args.host_id), timeout=15)
+            revoked = approvals.revoke_remote_leases(STATE, host_id=args.host_id)
+            cfg, _ = rpol.load_hosts_config(STATE)
+            targets = [args.host_id] if args.host_id else list(cfg.hosts.keys())
+            with private.locked(STATE, "remote/remote.lock"):
+                doc = rpol.load_locks_doc(STATE)
+                for hid in targets:
+                    doc["locked_hosts"][hid] = {"locked_at": __import__("time").time(), "reason": "emergency_kill_switch"}
+                rpol.save_locks_doc(STATE, doc)
+            return dict(ok=True, host_id=args.host_id, revoked_leases=revoked["revoked_count"],
+                        locked_hosts=targets, cancelled_jobs=0, closed_connections=0,
+                        interrupted_services=[], elapsed_ms=0.0)
+        if action == "grant":
+            cfg, hashes = rpol.load_hosts_config(STATE)
+            hcfg = cfg.hosts.get(args.host_id)
+            if hcfg is None:
+                raise private.BridgeError("unknown_remote_host", host_id=args.host_id)
+            if not hcfg.enabled:
+                raise private.BridgeError("remote_host_disabled", host_id=args.host_id)
+            if args.host_id in rpol.load_locks_doc(STATE).get("locked_hosts", {}):
+                raise private.BridgeError("remote_host_locked", host_id=args.host_id)
+            return approvals.grant_remote_lease(
+                STATE, args.host_id, hashes[args.host_id], args.target, args.ttl_minutes, granted_by="owner_cli"
+            )
+        if action == "audit":
+            if args.verify:
+                return rem.verify_audit_chain(STATE)
+            return dict(entries=rem.tail_audit_log(STATE, args.limit), chain=rem.verify_audit_chain(STATE))
+    if cmd == "sandbox":
+        from . import local_approvals as approvals
+        if action == "status":
+            if ipc.is_daemon_alive(STATE):
+                return ipc.DaemonClient(STATE).request("owner_sandbox_status", {})
+            leases = approvals.active_leases(STATE)
+            return dict(backend="seatbelt", seatbelt_ok=False, log_stream_ok=False, proxy_ok=False,
+                        pending_approvals=0, active_leases=len(leases),
+                        active_l3_leases=sum(1 for l in leases if l.get("level") == "L3"))
+        if action == "leases":
+            return dict(leases=approvals.active_leases(STATE, workspace=args.workspace))
+        if action == "grant":
+            ws_row = ws.registry(STATE)["workspaces"].get(args.workspace)
+            if not ws_row:
+                raise private.BridgeError("unknown_workspace")
+            return approvals.grant_lease(STATE, ws_row, args.scope_type, args.target, args.ttl_minutes,
+                                         granted_by="owner_cli", bridge_root=ROOT)
+        if action == "revoke":
+            return approvals.revoke_lease(STATE, args.lease_id)
+        if action == "revoke-all":
+            return approvals.revoke_all_leases(STATE, level=args.level)
+    if cmd == "approval":
+        client = ipc.DaemonClient(STATE)
+        if action == "list":
+            if not ipc.is_daemon_alive(STATE):
+                return dict(approvals=[])
+            return client.request("owner_approvals", dict(pending_only=bool(args.pending_only), heartbeat=bool(args.heartbeat)))
+        if action == "approve":
+            return client.request("owner_approve", dict(ticket_id=args.ticket_id, mode=args.mode,
+                                                        ttl_minutes=args.ttl_minutes))
+        if action == "deny":
+            return client.request("owner_deny", dict(ticket_id=args.ticket_id,
+                                                     lock_session=not args.no_lock_session))
     if cmd in ("module", "module-status"):
         if action not in ("list", None):
             local_modules.set_module(STATE, args.name, action == "enable")

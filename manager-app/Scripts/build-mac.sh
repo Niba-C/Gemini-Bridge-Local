@@ -34,11 +34,13 @@ fi
   "$root/Sources/ManagerCore.swift" \
   "$root/Sources/BridgeCLI.swift" \
   "$root/Sources/BridgeStore.swift" \
+  "$root/Sources/ApprovalView.swift" \
   "$root/Sources/MenuBarView.swift" \
   "$root/Sources/OverviewView.swift" \
   "$root/Sources/DaemonAndDCCView.swift" \
   "$root/Sources/WorkspacesView.swift" \
   "$root/Sources/ModulesView.swift" \
+  "$root/Sources/RemoteHostsView.swift" \
   "$root/Sources/DiagnosticsView.swift" \
   "$root/Sources/SnapshotsView.swift" \
   "$root/Sources/GeminiBridgeManagerApp.swift" \

@@ -61,15 +61,32 @@ BLOCKED_ENV_EXACT = frozenset({
     "PATH",
     "PYTHONPATH",
     "PYTHONHOME",
+    "PYTHONSTARTUP",
     "NODE_OPTIONS",
     "RUBYOPT",
     "PERL5OPT",
     "BASH_ENV",
     "ENV",
+    "ZDOTDIR",
     "CDPATH",
     "IFS",
     "LD_PRELOAD",
     "LD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH",
+    "GIT_SSH_COMMAND",
+    "GIT_SSH",
+    "GIT_EXEC_PATH",
+    "GIT_TEMPLATE_DIR",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+})
+
+PRIVILEGED_HANDLE_ENV = frozenset({
+    "SSH_AUTH_SOCK",
+    "DOCKER_HOST",
+    "GPG_AGENT_INFO",
 })
 
 BLOCKED_ENV_PREFIXES = (
@@ -1052,7 +1069,7 @@ ALWAYS_PRUNE = frozenset({".git","node_modules","__pycache__",".venv",".cache","
 CONDITIONAL_PRUNE = frozenset({"dist","build","vendor","target","binaries","library","temp","obj","logs"})
 
 
-def checked_gitdir(repo):
+def checked_gitdir(repo, workspace_root=None):
     """Accept local worktrees and submodules only with real metadata directories."""
     from .sensitive_files import is_sensitive_relpath
     path = repo/".git"
@@ -1066,43 +1083,104 @@ def checked_gitdir(repo):
         if not match:
             return None
         gitdir = (repo/match[1]).resolve(strict=True)
+        uid = os.getuid() if hasattr(os, "getuid") else 0
         def valid(folder):
             safe = "/".join(part for part in folder.parts if part.casefold() != ".git")
-            return (folder.is_dir() and not is_sensitive_relpath(safe)[0] and
+            return (folder.is_dir() and folder.stat().st_uid == uid and
+                    not is_sensitive_relpath(safe)[0] and
                     not any(part.startswith("gemini-bridge-local-v") for part in folder.parts) and
                     not (folder/"HEAD").is_symlink() and (folder/"HEAD").is_file())
         if not valid(gitdir):
             return None
+        common_path = None
         common = gitdir/"commondir"
         if os.path.lexists(common):
             st = common.lstat()
-            if (not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or st.st_size>4096 or
-                    not valid((gitdir/common.read_text().strip()).resolve(strict=True))):
+            if (not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or st.st_size>4096):
                 return None
+            common_path = (gitdir/common.read_text().strip()).resolve(strict=True)
+            if not valid(common_path):
+                return None
+        if workspace_root is not None:
+            ws_root = Path(workspace_root).resolve()
+            if not gitdir.is_relative_to(ws_root):
+                # Reject arbitrary external --separate-git-dir pointers.
+                # Only allow genuine worktrees (with matching back-pointer + commondir)
+                # or genuine submodules nested under a .git/modules/ directory.
+                is_worktree = False
+                if common_path is not None and os.path.lexists(gitdir/"gitdir"):
+                    back = gitdir/"gitdir"
+                    bst = back.lstat()
+                    if stat.S_ISREG(bst.st_mode) and bst.st_nlink == 1 and 0 < bst.st_size <= 4096:
+                        back_target = (gitdir / back.read_text().strip()).resolve(strict=False)
+                        if back_target == path.resolve(strict=False):
+                            is_worktree = True
+                parts_lower = [p.casefold() for p in gitdir.parts]
+                is_submodule = False
+                for idx in range(len(parts_lower) - 2):
+                    if parts_lower[idx] == ".git" and parts_lower[idx + 1] == "modules":
+                        cfg = gitdir / "config"
+                        if os.path.lexists(cfg):
+                            cst = cfg.lstat()
+                            if stat.S_ISREG(cst.st_mode) and cst.st_nlink == 1 and cst.st_size <= 65536:
+                                in_core = False
+                                for raw_ln in cfg.read_text(errors="replace").splitlines():
+                                    ln = raw_ln.strip()
+                                    if ln.startswith("[") and ln.endswith("]"):
+                                        in_core = ln[1:-1].strip().casefold() == "core"
+                                    elif in_core and re.match(r"(?i)^worktree\s*=", ln):
+                                        wt_val = ln.split("=", 1)[1].strip().strip('"')
+                                        if wt_val and (gitdir / wt_val).resolve(strict=False) == repo.resolve(strict=False):
+                                            is_submodule = True
+                                            break
+                        break
+                if not (is_worktree or is_submodule):
+                    return None
         return gitdir
     except (OSError, RuntimeError, ValueError):
         return None
+
+
+_GIT_HARDENED_CONFIG = (
+    ("core.fsmonitor", "false"),
+    ("core.hooksPath", "/dev/null"),
+    ("core.sshCommand", "/usr/bin/false"),
+    ("core.pager", "cat"),
+    ("diff.external", ""),
+    ("protocol.file.allow", "never"),
+    ("core.excludesFile", "/dev/null"),
+    ("submodule.recurse", "false"),
+    ("log.showSignature", "false"),
+    ("color.ui", "false"),
+    ("core.quotePath", "false"),
+)
 
 
 def git_command(repo):
     env = dict(PATH="/usr/bin:/bin:/usr/sbin:/sbin", LANG="C", GIT_OPTIONAL_LOCKS="0",
                GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL="", GIT_NO_LAZY_FETCH="1",
                GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
-               GIT_CEILING_DIRECTORIES=str(repo.parent))
-    cmd = ["/usr/bin/git", "--no-pager", "--no-optional-locks", "-c", "core.fsmonitor=false",
-           "-c", "core.hooksPath=/dev/null", "-c", "core.excludesFile=/dev/null",
-           "-c", "color.ui=false", "-c", "core.quotePath=false", "-c", "log.showSignature=false",
-           "-c", "submodule.recurse=false", "-c", "core.worktree="+str(repo)]
+               GIT_CEILING_DIRECTORIES=str(repo.parent),
+               GIT_CONFIG_COUNT=str(len(_GIT_HARDENED_CONFIG)))
+    cmd = ["/usr/bin/git", "--no-pager", "--no-optional-locks"]
+    for idx, (key, value) in enumerate(_GIT_HARDENED_CONFIG):
+        env[f"GIT_CONFIG_KEY_{idx}"] = key
+        env[f"GIT_CONFIG_VALUE_{idx}"] = value
+        cmd.extend(["-c", f"{key}={value}"])
+    cmd.extend(["-c", "core.worktree="+str(repo)])
     return cmd, env
 
 
 def safe_git_config(cmd, env, root):
-    # A repository can define filters that Git launches during ordinary
-    # working-tree reads. Fail closed before doing any such work.
-    filters = subprocess.run(cmd+["config","--get-regexp",r"^filter\..*\.(clean|process)$"],
-                             cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, timeout=2)
-    return filters.returncode == 1
+    # A repository can define filters or Git 2.54+ hook.*.command entries that
+    # Git launches during ordinary working-tree operations. Fail closed.
+    for pattern in (r"^filter\..*\.(clean|process)$", r"^hook\..*\.command$"):
+        proc = subprocess.run(cmd+["config","--get-regexp",pattern],
+                              cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=2)
+        if proc.returncode != 1:
+            return False
+    return True
 
 
 def environment(root):
@@ -1135,7 +1213,7 @@ def environment(root):
                         data["npm_scripts"] = list(scripts)[:64]
     except (OSError, ValueError, AttributeError, RecursionError):
         pass
-    if checked_gitdir(root):
+    if checked_gitdir(root, workspace_root=root):
         cmd,env = git_command(root)
         try:
             # Refuse to trigger project-defined clean/process filters while probing.
@@ -1257,7 +1335,7 @@ def network_env(state):
         return {}
 
 
-def build_agent_env(extra_env=None, *, state=None):
+def build_agent_env(extra_env=None, *, state=None, sandbox_level="L1", proxy_env=None):
     """Preserve developer toolchains without copying provider credentials to a job."""
     home = Path.home()
     variables = {"TOOLCHAINS", "DEVELOPER_DIR", "UE_ROOT", "BLENDER_USER_SCRIPTS",
@@ -1266,8 +1344,14 @@ def build_agent_env(extra_env=None, *, state=None):
                  "PKG_CONFIG_PATH", "PYTHONUNBUFFERED", "PYTHONDONTWRITEBYTECODE", "UV_OFFLINE",
                  "UV_PYTHON_DOWNLOADS", "NVM_DIR", "PNPM_HOME", "XCODE_SELECT_PATH"}
     prefixes = ("LC_", "CMAKE_", "CONDA_", "NVM_", "HOMEBREW_", "XDG_", "BLENDER_USER_")
+    sandboxed = sandbox_level in ("L0", "L1", "L2")
     env = {k: v for k, v in os.environ.items() if not is_blocked_env_key(k) and
+           (not sandboxed or k not in PRIVILEGED_HANDLE_ENV) and
            (k in MACOS_ENV_ALLOWLIST or k in variables or k.startswith(prefixes))}
+    if not sandboxed:
+        for k in PRIVILEGED_HANDLE_ENV:
+            if k in os.environ:
+                env[k] = os.environ[k]
     extra = [home / ".local/bin", home / ".cargo/bin", Path("/opt/homebrew/bin"),
              Path("/opt/homebrew/sbin"), Path("/usr/local/bin")]
     for key in ("VIRTUAL_ENV", "CONDA_PREFIX"):
@@ -1288,14 +1372,21 @@ def build_agent_env(extra_env=None, *, state=None):
     env.setdefault("TMPDIR", tempfile.gettempdir())
     env.setdefault("LANG", "en_US.UTF-8")
     env.setdefault("TERM", "xterm-256color")
-    if state is not None:
+    if not sandboxed and state is not None:
         env.update(network_env(state))
     for key, value in (extra_env or {}).items():
         if key in PROXY_KEYS:
+            if sandboxed:
+                raise ValueError("environment_variable_rejected")
             validate_proxy({key:value})
+        if sandboxed and key in PRIVILEGED_HANDLE_ENV:
+            raise ValueError("environment_variable_rejected")
         if (not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]{0,127}", key)
                 or is_blocked_env_key(key) or key.upper() in {"TMPDIR", "SHELL", "USER", "LOGNAME", "PWD"}
                 or not isinstance(value, str) or "\0" in value or len(value.encode()) > 65536):
             raise ValueError("environment_variable_rejected")
         env[key] = value
+    if sandboxed and proxy_env:
+        validate_proxy(proxy_env)
+        env.update(proxy_env)
     return env

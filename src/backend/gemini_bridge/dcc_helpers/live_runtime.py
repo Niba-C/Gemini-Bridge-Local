@@ -76,7 +76,7 @@ class Live:
         self.current = None
         self.busy = False
         folder = Path(os.environ.get("GEMINI_BRIDGE_DCC_SESSION_DIR") or globals().get("DEFAULT_SESSION_DIR")
-                      or Path.home() / ".local/share/gemini-bridge-local-v1.1.0/state/dcc-sessions")
+                      or Path.home() / ".local/share/gemini-bridge-local-v1.3.0/state/dcc-sessions")
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         st = folder.lstat()
         if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:

@@ -976,3 +976,146 @@ def rollback(state, snapshot_id=None, force=False, *, workspace=None, paths=None
                         rolled_back_snapshots=summary.get("rolled_back_snapshots"))
         result.update(summary)
         return dict(result, restored=restored, rollback_of=record["snapshot_id"])
+
+
+def commit_staged_file(state, tool: str, target: ResolvedPath, staging_path: Path,
+                       *, expected=..., overwrite: bool = True) -> dict:
+    """Commit a downloaded/received staging file into a workspace with snapshot tracking.
+
+    Files <= MAX_FILE_BYTES reuse commit() with full content-addressed blobs.
+    Larger files stream atomically via dir_fd + os.replace without entering the blob store,
+    while still storing a small overwritten 'before' blob when available.
+    """
+    st = staging_path.lstat()
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise BridgeError("invalid_staging_file")
+    with transaction(state):
+        fresh = _fresh(state, target)
+        exists = fresh.path.exists()
+        if exists and not overwrite:
+            raise BridgeError("destination_exists")
+        if st.st_size <= MAX_FILE_BYTES:
+            data = staging_path.read_bytes()
+            if len(data) != st.st_size:
+                raise BridgeError("file_changed")
+            eff_expected = None if (not overwrite and expected is ...) else expected
+            res = commit(state, tool, [Change(fresh, data, expected=eff_expected)])
+            return dict(res, path=str(fresh.path), sha256=sha256(data).hexdigest(),
+                        bytes=len(data), action="modified" if exists else "created")
+        # Streaming path for files larger than MAX_FILE_BYTES (20 MiB):
+        # open staging_path once with O_NOFOLLOW and verify identity before/after copying.
+        before, before_raw = _current(fresh, capture=True)
+        if expected is not ... and expected != before["sha256"]:
+            raise BridgeError("sha256_mismatch", path=fresh.rel_path,
+                              current_sha256=before["sha256"], size_bytes=before["size"])
+        blobs = {}
+        warnings = ["exceeds_max_file_size"]
+        if before["blob_stored"]:
+            blobs[before["sha256"]] = before_raw
+        elif before["blob_reason"]:
+            warnings.append(before["blob_reason"])
+        ident = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + secrets.token_hex(6)
+        mode = before["mode"] if before["mode"] is not None else 0o600
+        rows = _index(state)
+        rec_path = _record_path(state, ident)
+        created: list[Path] = []
+        tmp_name = ".gb-stage-" + secrets.token_hex(12)
+        parent_rel = fresh.path.parent.relative_to(fresh.root)
+        fd = None
+        replaced = False
+        try:
+            for d_hex, raw in blobs.items():
+                _put_blob(state, d_hex, raw)
+            _mkdirs(fresh, fresh.path.parent, created)
+            fd = open_dir_nofollow(fresh.root, parent_rel)
+            verify_dir_fd_unchanged(fresh.root, parent_rel, fd)
+            src_fd = os.open(staging_path, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                src_st = os.fstat(src_fd)
+                if (not stat.S_ISREG(src_st.st_mode) or src_st.st_nlink != 1
+                        or (src_st.st_dev, src_st.st_ino) != (st.st_dev, st.st_ino)):
+                    raise BridgeError("invalid_staging_file")
+                out_fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=fd)
+                digest = sha256()
+                written = 0
+                with os.fdopen(src_fd, "rb", closefd=False) as in_f, os.fdopen(out_fd, "wb") as out_f:
+                    while chunk := in_f.read(1 << 20):
+                        out_f.write(chunk)
+                        digest.update(chunk)
+                        written += len(chunk)
+                    out_f.flush()
+                    os.fsync(out_f.fileno())
+                if written != src_st.st_size:
+                    raise BridgeError("file_changed")
+                after_sha = digest.hexdigest()
+            finally:
+                os.close(src_fd)
+            after = _side(None, mode, size=written, digest=after_sha)
+            entry = dict(
+                action="modified" if before["exists"] else "created",
+                path=str(fresh.path),
+                rel_path=fresh.rel_path,
+                workspace=fresh.workspace,
+                generation=fresh.generation,
+                root_identity=fresh.root_identity,
+                directory=False,
+                metadata_only=False,
+                moved_from=None,
+            )
+            for label, side in (("before", before), ("after", after)):
+                entry.update({f"{label}_{k}": v for k, v in side.items()})
+            undoable = not before["blob_reason"]
+            record = dict(
+                snapshot_id=ident,
+                created_at=time.time(),
+                tool=tool,
+                workspace=fresh.workspace,
+                workspaces=[fresh.workspace],
+                summary=f"{tool} · 1 · {fresh.rel_path}",
+                total_blob_bytes=sum(map(len, blobs.values())),
+                rollback_of=None,
+                client_session_id=client_session.get(),
+                rolled_back_snapshots=None,
+                undoable=undoable,
+                snapshot_warning=", ".join(sorted(set(warnings))),
+            )
+            row = dict(record, paths=[fresh.rel_path], _refs={k: len(v) for k, v in blobs.items()})
+            record["entries"] = [entry]
+            storage.save(rec_path, dict(record, pending=True))
+            verify_dir_fd_unchanged(fresh.root, parent_rel, fd)
+            if not overwrite:
+                os.link(tmp_name, fresh.path.name, src_dir_fd=fd, dst_dir_fd=fd)
+                os.unlink(tmp_name, dir_fd=fd)
+            else:
+                os.replace(tmp_name, fresh.path.name, src_dir_fd=fd, dst_dir_fd=fd)
+            replaced = True
+            storage.save(rec_path, record)
+            _publish(state, [row, *rows])
+        except BaseException:
+            if fd is not None:
+                with suppress(OSError):
+                    os.unlink(tmp_name, dir_fd=fd)
+                if replaced:
+                    with suppress(OSError, BridgeError):
+                        if before["exists"] and before["blob_stored"]:
+                            _write(fresh, blobs[before["sha256"]], before["mode"], None)
+                        elif not before["exists"]:
+                            os.unlink(fresh.path.name, dir_fd=fd)
+            with suppress(OSError):
+                rec_path.unlink(missing_ok=True)
+            for folder in reversed(created):
+                with suppress(OSError):
+                    folder.rmdir()
+            raise
+        finally:
+            if fd is not None:
+                os.close(fd)
+        return dict(
+            snapshot_id=ident,
+            snapshot_warning=record["snapshot_warning"],
+            undoable=undoable,
+            path=str(fresh.path),
+            sha256=after_sha,
+            bytes=written,
+            action=entry["action"],
+        )

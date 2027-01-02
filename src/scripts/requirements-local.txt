@@ -12,6 +12,10 @@ anyio==4.16.0 \
     #   mcp
     #   sse-starlette
     #   starlette
+asyncssh==2.26.0 \
+    --hash=sha256:67b01cc10c41b6232c64b14614f33ccc33899748b98a690c4968aa6eec8fc430 \
+    --hash=sha256:c6217b498d3471406abbc4a72714d987d524b71f9440d7ef16852576704d5025
+    # via gemini-bridge
 attrs==26.1.0 \
     --hash=sha256:c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309 \
     --hash=sha256:d03ceb89cb322a8fd706d4fb91940737b6642aa36998fe130a9bc96c985eff32

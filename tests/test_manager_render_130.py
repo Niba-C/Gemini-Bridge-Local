@@ -3,7 +3,7 @@ import pwd
 import shlex
 
 from acceptance_support import *
-from setup_v110_upgrade import APP, BINARY, verify_app
+from setup_v130_upgrade import APP, BINARY, verify_app
 
 
 class ManagerRender(Installed):
@@ -17,6 +17,10 @@ class ManagerRender(Installed):
         record = run("/usr/bin/xcrun", "dwarfdump", "--uuid", copy/BINARY).stdout
         self.assertRegex(record, r"^UUID: [a-fA-F0-9-]{36} \(arm64\)")
         self.assertNotIn("00000000-0000-0000-0000-000000000000", record)
+        # Verify NSLocalNetworkUsageDescription is present in the release Info.plist.
+        import plistlib
+        plist = plistlib.loads((copy/"Contents/Info.plist").read_bytes())
+        self.assertTrue(plist.get("NSLocalNetworkUsageDescription"))
         env = dict(self.env, CFFIXED_USER_HOME=self.env["HOME"])
         share = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local/share"
         profile = ('(version 1)(allow default)(deny file-read* (literal ' +
@@ -89,12 +93,44 @@ class ManagerRender(Installed):
             trash.chmod(0o700)
         self.job(argv=["/bin/echo","Build passed"])
         self.job(command="printf 'ready\\n'; sleep 45", wait_seconds=.15, is_daemon=True, pty=True)
+        # Seed a pending L2 approval ticket FIRST (before granting L3, which covers all scopes).
+        import threading
+        ap_done = threading.Event()
+        def hold_ticket():
+            try:
+                self.rpc("run_command", command="npm install left-pad", elevation={
+                    "scope_type": "preset", "target": "pkg_js", "reason": "安装构建依赖"
+                })
+            except Exception:
+                pass
+            finally:
+                ap_done.set()
+        threading.Thread(target=hold_ticket, daemon=True).start()
+        until(lambda: len(self.cli("approval", "list", "--pending-only")["approvals"]) == 1)
+        l3_lease = self.cli("sandbox", "grant", "demo", "--scope-type", "unsandboxed",
+                            "--target", "host_unsandboxed", "--ttl-minutes", "10")
+        self.cli("module", "enable", "remote")
+        self.cli("remote", "keygen", "win4090")
+        from gemini_bridge.remote_helpers import setup_scripts
+        pair_code = setup_scripts.encode_pairing_code({
+            "v": 1, "host_id": "win4090", "os_family": "windows", "port": 22,
+            "host_key_sha256": "SHA256:" + "A" * 43, "addresses": ["172.20.10.5"],
+        })
+        self.cli("remote", "pair", pair_code, "--cidr", "172.20.10.0/28", "--display-name", "RTX 4090 Workstation")
         target = Path(os.environ.get("GB_RENDER_OUTPUT",str(self.tmp/"views")))
         target.mkdir(mode=0o700, exist_ok=True)
-        result = run(binary,self.tmp/"home",target,env=self.env,cwd=self.tmp)
-        self.assertIn("ALL PASSED (7 checks)",result.stdout)
+        try:
+            result = run(binary,self.tmp/"home",target,env=self.env,cwd=self.tmp)
+        finally:
+            for row in self.cli("approval", "list", "--pending-only")["approvals"]:
+                self.cli("approval", "deny", row["ticket_id"], "--no-lock-session")
+            self.cli("sandbox", "revoke-all")
+            self.cli("remote", "remove", "win4090", "--delete-keys")
+            self.cli("module", "disable", "remote")
+            ap_done.wait(timeout=3)
+        self.assertIn("ALL PASSED (8 checks)",result.stdout)
         views=sorted(target.glob("*.png"))
-        self.assertEqual(len(views),7)
+        self.assertEqual(len(views),8)
         import struct
         sizes={}
         for view in views:

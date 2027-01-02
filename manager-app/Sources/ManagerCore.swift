@@ -9,7 +9,7 @@ public struct BridgeInstallation: Identifiable, Hashable, Sendable {
     public let version: String
     public let prefixURL: URL
 
-    public var isCurrent: Bool { version == "1.1.0" }
+    public var isCurrent: Bool { version == "1.3.0" }
     public var bridgeURL: URL { prefixURL.appendingPathComponent("bridge") }
     public var geminiURL: URL { prefixURL.appendingPathComponent("gemini") }
 
@@ -43,7 +43,7 @@ public enum BridgePrefixDiscovery {
             let name = entry.lastPathComponent
             guard name.hasPrefix(prefixName) else { continue }
             let version = String(name.dropFirst(prefixName.count))
-            guard ["1.1.0", "1.0.0", "0.9.0", "0.8.1"].contains(version) else { continue }
+            guard ["1.3.0", "1.2.0", "1.1.0", "1.0.0", "0.9.0", "0.8.1"].contains(version) else { continue }
             guard isTrustedDir(entry.path, uid: myUID) else { continue }
             let markerPath = entry.appendingPathComponent(".local-rc").path
             let bridgePath = entry.appendingPathComponent("bridge").path
@@ -154,6 +154,9 @@ struct WorkspaceEntry: Identifiable, Decodable, Sendable {
     let label: String?
     let expiresAt: TimeInterval?
     let revertAccess: WorkspaceAccess?
+    let allowRoExec: Bool?
+    let sandboxPresets: [String]?
+    let allowLocalhost: Bool?
     var title: String { label?.isEmpty == false ? label ?? name : name }
     let rootIdentity: String?
     let isDefault: Bool?
@@ -170,6 +173,8 @@ struct WorkspaceList: Decodable, Sendable {
 struct ModuleStatus: Decodable, Sendable {
     let core: Bool
     let dcc3D: Bool
+    let remote: Bool?
+    var remoteEnabled: Bool { remote == true }
 }
 
 struct ModuleReport: Decodable, Sendable {
@@ -204,10 +209,181 @@ struct SnapshotQuota: Decodable, Sendable {
     var used: String { ByteCountFormatter.string(fromByteCount: Int64(usedBytes), countStyle: .binary) }
 }
 
+struct SandboxStatus: Decodable, Sendable {
+    let backend: String
+    let seatbeltOk: Bool
+    let logStreamOk: Bool
+    let proxyOk: Bool
+    let pendingApprovals: Int
+    let activeLeases: Int
+    let activeL3Leases: Int
+}
+
+struct SandboxViolation: Decodable, Sendable, Identifiable {
+    let source: String
+    let operation: String
+    let target: String
+    let process: String
+    var id: String { "\(source)-\(operation)-\(target)-\(process)" }
+}
+
+struct SuggestedElevation: Decodable, Sendable {
+    let level: String
+    let scopeType: String
+    let target: String
+    let highRisk: Bool?
+    let hardProtected: Bool?
+    let reason: String?
+}
+
+struct SandboxLease: Decodable, Sendable, Identifiable {
+    let leaseId: String
+    let workspace: String
+    let level: String
+    let scopeType: String
+    let target: String
+    let createdAt: TimeInterval
+    let expiresAt: TimeInterval
+    let grantedBy: String?
+    var id: String { leaseId }
+    var scopeTitle: String {
+        ["preset": "预设", "net_domain": "域名", "fs_write": "目录写入", "unsandboxed": "免沙箱", "remote": "远端 SSH"][scopeType] ?? scopeType
+    }
+}
+
+struct LeaseList: Decodable, Sendable {
+    let leases: [SandboxLease]
+}
+
+struct ApprovalTicket: Decodable, Sendable, Identifiable {
+    let ticketId: String
+    let workspace: String
+    let cwd: String
+    let commandPreview: String
+    let commandFull: String?
+    let commandFullLength: Int?
+    let commandTruncated: Bool?
+    let envOverrides: [String: String]?
+    let scopeType: String
+    let target: String
+    let riskLevel: String
+    let reason: String
+    let requestedTtlMinutes: Int?
+    let status: String
+    let decisionMode: String?
+    let leaseId: String?
+    let violations: [SandboxViolation]?
+    let createdAt: TimeInterval
+    let expiresAt: TimeInterval
+    var id: String { ticketId }
+    var scopeTitle: String {
+        ["preset": "工具预设", "net_domain": "域名放行", "fs_write": "目录写入", "unsandboxed": "L3 免沙箱", "remote": "远端 SSH"][scopeType] ?? scopeType
+    }
+}
+
+struct ApprovalList: Decodable, Sendable {
+    let approvals: [ApprovalTicket]
+}
+
 struct AccessSummary: Decodable, Equatable, Sendable {
     let name: String
     let access: WorkspaceAccess
     let expiresAt: TimeInterval?
+    let allowRoExec: Bool?
+    let sandboxPresets: [String]?
+    let allowLocalhost: Bool?
+}
+
+struct RemoteStatusSummary: Decodable, Sendable {
+    let enabled: Bool?
+    let hostCount: Int
+    let enabledHosts: Int
+    let lockedHosts: [String]
+    let activeJobs: Int
+    let activeRemoteLeases: Int
+    let managerOnline: Bool
+    let failClosedWhenManagerOffline: Bool
+}
+
+struct RemoteRootInfo: Decodable, Sendable {
+    let access: String
+    let allowedExtensions: [String]
+}
+
+struct RemoteServiceInfo: Decodable, Sendable {
+    let profile: String
+    let port: Int
+}
+
+struct RemoteTemplateInfo: Decodable, Sendable {
+    let description: String
+}
+
+struct RemoteHostSummary: Decodable, Sendable, Identifiable {
+    let hostId: String
+    let displayName: String
+    let osFamily: String
+    let enabled: Bool
+    let locked: Bool
+    let lockReason: String?
+    let addresses: [String]
+    let allowedCidrs: [String]
+    let port: Int
+    let hostKeySha256: String
+    let configSha256: String
+    let profiles: [String]
+    let roots: [String: RemoteRootInfo]
+    let services: [String: RemoteServiceInfo]
+    let templates: [String: RemoteTemplateInfo]
+    let activeLeases: Int
+    var id: String { hostId }
+}
+
+struct RemoteHostsReport: Decodable, Sendable {
+    let hosts: [RemoteHostSummary]
+    let summary: RemoteStatusSummary
+}
+
+struct RemoteInitScriptResult: Decodable, Sendable {
+    let hostId: String
+    let osFamily: String
+    let filename: String
+    let script: String
+    let workerPublicKey: String
+    let sftpPublicKey: String
+}
+
+struct RemotePairResult: Decodable, Sendable {
+    let hostId: String
+    let osFamily: String
+    let hostKeySha256: String
+    let addresses: [String]
+    let allowedCidrs: [String]
+    let configSha256: String
+}
+
+struct RemoteTestCheck: Decodable, Sendable, Identifiable {
+    let name: String
+    let ok: Bool
+    let detail: String
+    var id: String { name }
+}
+
+struct RemoteTestReport: Decodable, Sendable {
+    let hostId: String
+    let ok: Bool
+    let checks: [RemoteTestCheck]
+}
+
+struct RemoteKillResult: Decodable, Sendable {
+    let ok: Bool
+    let hostId: String?
+    let revokedLeases: Int
+    let lockedHosts: [String]
+    let cancelledJobs: Int
+    let closedConnections: Int
+    let interruptedServices: [String]
+    let elapsedMs: Double
 }
 
 struct DoctorReport: Decodable, Sendable {
@@ -221,6 +397,8 @@ struct DoctorReport: Decodable, Sendable {
     let workspaceCount: Int?
     let projects: Int?
     let modules: ModuleStatus?
+    let sandbox: SandboxStatus?
+    let remote: RemoteStatusSummary?
     let activeSessions: Int?
     let clientActivity: ClientActivity?
     let networkEnvKeys: [String]?
@@ -300,11 +478,26 @@ struct AgentSessionSummary: Identifiable, Decodable, Sendable {
     let pid: Int?
     let output: String?
     let truncated: Bool?
+    let sandboxLevel: String?
+    let sandboxBlocked: Bool?
+    let attribution: String?
+    let sandboxViolations: [SandboxViolation]?
+    let suggestedElevation: SuggestedElevation?
+    let sandboxWarning: String?
     var id: String { sessionId }
     var live: Bool { status == "running" }
     var title: String {
         ["running":"运行中", "succeeded":"成功", "failed":"失败", "cancelled":"已终止",
-         "interrupted":"已中断", "timed_out":"超时"][status] ?? status
+         "interrupted":"已中断", "timed_out":"超时", "sandbox_blocked":"沙箱拦截"][status] ?? status
+    }
+    var sandboxBadge: String? {
+        switch sandboxLevel {
+        case "L0": "L0 只读"
+        case "L1": "L1 沙箱"
+        case "L2": "L2 开小口"
+        case "L3": "L3 免沙箱"
+        default: nil
+        }
     }
 }
 
@@ -414,10 +607,146 @@ struct RollbackPreview: Decodable, Sendable {
     let blocking: [String]
 }
 
+struct LocalSubnet: Identifiable, Equatable, Sendable {
+    let interface: String
+    let address: String
+    let cidr: String
+    let isPhysicalLAN: Bool
+    var id: String { "\(interface)-\(cidr)" }
+}
+
+enum RemoteCIDRHelper {
+    static func parse(_ raw: String) -> [String] {
+        var out: [String] = []
+        var seen: Set<String> = []
+        let seps = CharacterSet(charactersIn: ",，; \t\r\n")
+        for piece in raw.components(separatedBy: seps) {
+            let trimmed = piece.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && seen.insert(trimmed).inserted {
+                out.append(trimmed)
+            }
+        }
+        return out
+    }
+
+    static func formatIPv4Address(_ ipHostOrder: UInt32) -> String {
+        "\((ipHostOrder >> 24) & 0xFF).\((ipHostOrder >> 16) & 0xFF).\((ipHostOrder >> 8) & 0xFF).\(ipHostOrder & 0xFF)"
+    }
+
+    static func formatIPv4CIDR(ipHostOrder: UInt32, maskHostOrder: UInt32) -> String? {
+        let inv = ~maskHostOrder
+        guard (inv & (inv &+ 1)) == 0 else { return nil }
+        let prefixLen = maskHostOrder.nonzeroBitCount
+        guard (8...32).contains(prefixLen) else { return nil }
+        if (ipHostOrder >> 24) == 127 { return nil }
+        if (ipHostOrder >> 16) == 0xA9FE { return nil }
+        let network = ipHostOrder & maskHostOrder
+        guard network != 0 else { return nil }
+        return "\(formatIPv4Address(network))/\(prefixLen)"
+    }
+
+    static func detectLocalSubnets() -> [LocalSubnet] {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return [] }
+        defer { freeifaddrs(first) }
+        var candidates: [LocalSubnet] = []
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = cursor {
+            defer { cursor = current.pointee.ifa_next }
+            let iface = current.pointee
+            let flags = iface.ifa_flags
+            guard (flags & UInt32(IFF_UP)) != 0,
+                  (flags & UInt32(IFF_RUNNING)) != 0,
+                  (flags & UInt32(IFF_LOOPBACK)) == 0,
+                  let addrPtr = iface.ifa_addr,
+                  let maskPtr = iface.ifa_netmask,
+                  Int32(addrPtr.pointee.sa_family) == AF_INET,
+                  Int32(maskPtr.pointee.sa_family) == AF_INET else {
+                continue
+            }
+            let ipHostOrder = addrPtr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                UInt32(bigEndian: $0.pointee.sin_addr.s_addr)
+            }
+            let maskHostOrder = maskPtr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                UInt32(bigEndian: $0.pointee.sin_addr.s_addr)
+            }
+            guard let cidr = formatIPv4CIDR(ipHostOrder: ipHostOrder, maskHostOrder: maskHostOrder) else {
+                continue
+            }
+            let name = String(cString: iface.ifa_name)
+            candidates.append(LocalSubnet(
+                interface: name,
+                address: formatIPv4Address(ipHostOrder),
+                cidr: cidr,
+                isPhysicalLAN: name.hasPrefix("en")
+            ))
+        }
+        candidates.sort { lhs, rhs in
+            if lhs.isPhysicalLAN != rhs.isPhysicalLAN { return lhs.isPhysicalLAN && !rhs.isPhysicalLAN }
+            if lhs.interface != rhs.interface { return lhs.interface < rhs.interface }
+            return lhs.cidr < rhs.cidr
+        }
+        var seen: Set<String> = []
+        return candidates.filter { seen.insert($0.cidr).inserted }
+    }
+
+    static func defaultCIDRText(from subnets: [LocalSubnet] = detectLocalSubnets()) -> String {
+        subnets.first?.cidr ?? "192.168.1.0/24"
+    }
+
+    static func validate(_ cidrs: [String]) -> String? {
+        guard !cidrs.isEmpty else {
+            return "请至少填写一个允许的源网段 (CIDR)"
+        }
+        for raw in cidrs {
+            if raw.hasPrefix("-") {
+                return "CIDR 不能以 '-' 开头：\(raw)"
+            }
+            let parts = raw.split(separator: "/", omittingEmptySubsequences: false)
+            guard parts.count == 2,
+                  let prefix = Int(parts[1]),
+                  !parts[0].isEmpty else {
+                return "CIDR 格式无效（示例：192.168.137.0/24）：\(raw)"
+            }
+            let host = String(parts[0])
+            var v4 = in_addr()
+            if host.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 {
+                guard (8...32).contains(prefix) else {
+                    return "IPv4 网段前缀必须在 /8 到 /32 之间：\(raw)"
+                }
+                continue
+            }
+            var v6 = in6_addr()
+            if host.withCString({ inet_pton(AF_INET6, $0, &v6) }) == 1 {
+                guard (32...128).contains(prefix) else {
+                    return "IPv6 网段前缀必须在 /32 到 /128 之间：\(raw)"
+                }
+                continue
+            }
+            return "无效的 IP 地址：\(raw)"
+        }
+        return nil
+    }
+}
+
 enum OwnerCommand: Sendable {
     case activity, dccStatus, networkShow, networkClear, networkSet([String:String])
     case label(String, String), rebind(String, String?), temporary(String, WorkspaceAccess, Int, WorkspaceAccess)
-    case importV100(String), launchBlender(String)
+    case importV100(String), importV110(String), importV120(String), launchBlender(String)
+    case remoteModule(Bool)
+    case remoteList
+    case remoteInitScript(String, String, [String], String, String?, Int, Bool, [String])
+    case remotePair(String, [String], String?, String?)
+    case remoteRemove(String, Bool)
+    case remoteTest(String)
+    case remoteLock(String, String?)
+    case remoteUnlock(String)
+    case remoteKill(String?)
+    case remoteGrant(String, String, Int)
+    case workspaceRoExec(String, Bool), workspaceSandbox(String, [String]?, Bool?)
+    case sandboxStatus, sandboxLeases(String?), sandboxGrant(String, String, String, Int)
+    case sandboxRevoke(String), sandboxRevokeAll(String?)
+    case approvals(Bool), approveTicket(String, String, Int?), denyTicket(String, Bool)
     case diff(String, String), preview(String), range(String, String, Bool), single(String, String, Bool)
     case input(String, String, Bool), output(String, Int)
 
@@ -444,6 +773,55 @@ enum OwnerCommand: Sendable {
         case let .temporary(name, access, ttl, revert):
             return ["workspace", "set-access", name, access.rawValue, "--ttl-minutes", String(ttl), "--revert-access", revert.rawValue]
         case let .importV100(path): return ["import-v100", path]
+        case let .importV110(path): return ["import-v110", path]
+        case let .importV120(path): return ["import-v120", path]
+        case .remoteModule(let value): return ["module", value ? "enable" : "disable", "remote"]
+        case .remoteList: return ["remote", "list", "--heartbeat"]
+        case let .remoteInitScript(hostId, osFamily, cidrs, preset, exchangeDir, comfyPort, keepCurrentUser, allowAdminUsers):
+            var args = ["remote", "init-script", "--os=\(osFamily)", "--preset=\(preset)", "--comfy-port=\(comfyPort)"]
+            for c in cidrs { args.append("--cidr=\(c)") }
+            if let exchangeDir, !exchangeDir.isEmpty { args.append("--exchange-dir=\(exchangeDir)") }
+            if !keepCurrentUser { args.append("--no-keep-current-user") }
+            for u in allowAdminUsers where !u.isEmpty { args.append("--allow-admin-user=\(u)") }
+            args += ["--", hostId]
+            return args
+        case let .remotePair(code, cidrs, displayName, hostId):
+            var args = ["remote", "pair"]
+            for c in cidrs { args.append("--cidr=\(c)") }
+            if let displayName, !displayName.isEmpty { args.append("--display-name=\(displayName)") }
+            if let hostId, !hostId.isEmpty { args.append("--host-id=\(hostId)") }
+            args += ["--", code]
+            return args
+        case let .remoteRemove(hostId, deleteKeys):
+            return ["remote", "remove"] + (deleteKeys ? ["--delete-keys"] : []) + ["--", hostId]
+        case let .remoteTest(hostId): return ["remote", "test", "--", hostId]
+        case let .remoteLock(hostId, reason):
+            return ["remote", "lock"] + (reason.map { ["--reason=\($0)"] } ?? []) + ["--", hostId]
+        case let .remoteUnlock(hostId): return ["remote", "unlock", "--", hostId]
+        case let .remoteKill(hostId):
+            return ["remote", "kill"] + (hostId.map { ["--host-id=\($0)"] } ?? [])
+        case let .remoteGrant(hostId, target, ttl):
+            return ["remote", "grant", "--target=\(target)", "--ttl-minutes=\(ttl)", "--", hostId]
+        case let .workspaceRoExec(name, enabled): return ["workspace", "set-ro-exec", name, enabled ? "on" : "off"]
+        case let .workspaceSandbox(name, presets, allowLocalhost):
+            var args = ["workspace", "set-sandbox", name]
+            if let presets {
+                if presets.isEmpty { args.append("--clear-presets") }
+                else { for p in presets { args += ["--preset", p] } }
+            }
+            if let allowLocalhost { args += ["--allow-localhost", allowLocalhost ? "on" : "off"] }
+            return args
+        case .sandboxStatus: return ["sandbox", "status"]
+        case let .sandboxLeases(ws): return ["sandbox", "leases"] + (ws.map { ["--workspace", $0] } ?? [])
+        case let .sandboxGrant(ws, scope, target, ttl):
+            return ["sandbox", "grant", ws, "--scope-type", scope, "--target", target, "--ttl-minutes", String(ttl)]
+        case let .sandboxRevoke(id): return ["sandbox", "revoke", id]
+        case let .sandboxRevokeAll(level): return ["sandbox", "revoke-all"] + (level.map { ["--level", $0] } ?? [])
+        case let .approvals(pendingOnly): return ["approval", "list", "--heartbeat"] + (pendingOnly ? ["--pending-only"] : [])
+        case let .approveTicket(id, mode, ttl):
+            return ["approval", "approve", id, "--mode", mode] + (ttl.map { ["--ttl-minutes", String($0)] } ?? [])
+        case let .denyTicket(id, lockSession):
+            return ["approval", "deny", id] + (lockSession ? [] : ["--no-lock-session"])
         case let .launchBlender(name): return ["dcc", "launch-blender", "--workspace", name]
         case let .diff(id, path): return ["snapshot", "diff", id, "--path=" + path]
         case .preview(let id): return ["snapshot", "preview", id]

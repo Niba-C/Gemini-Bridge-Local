@@ -4,6 +4,7 @@ enum ManagerSection: String, CaseIterable, Identifiable {
     case overview = "概览"
     case workspaces = "工作区"
     case modules = "工具模块"
+    case remote = "远端主机"
     case snapshots = "快照与回滚"
     case sessions = "会话与引擎"
     case diagnostics = "诊断与日志"
@@ -14,6 +15,7 @@ enum ManagerSection: String, CaseIterable, Identifiable {
         case .overview: "gauge.with.dots.needle.33percent"
         case .workspaces: "folder"
         case .modules: "square.grid.2x2"
+        case .remote: "server.rack"
         case .snapshots: "clock.arrow.circlepath"
         case .sessions: "terminal"
         case .diagnostics: "stethoscope"
@@ -35,7 +37,7 @@ struct GeminiBridgeManagerApp: App {
         MenuBarExtra {
             MenuBarPopoverView(store: store)
         } label: {
-            Label(store.stateText, systemImage: store.menuIcon)
+            Label(store.menuLabel, systemImage: store.menuIcon)
         }.menuBarExtraStyle(.window)
     }
 }
@@ -48,52 +50,80 @@ struct ManagerRootView: View {
 
     var body: some View {
         NavigationSplitView {
-            List(ManagerSection.allCases, selection: $selection) { section in
-                Label(section.rawValue, systemImage: section.symbol).tag(section)
-            }
-            .listStyle(.sidebar)
-            .navigationSplitViewColumnWidth(min: 178, ideal: 200, max: 245)
-            .safeAreaInset(edge: .bottom) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Divider()
-                    StatusLight(store: store)
-                    Text("Gemini Bridge Manager 1.1.0")
-                        .font(.caption2).foregroundStyle(.secondary)
-                }
-                .padding(14)
-            }
+            ManagerSidebar(selection: $selection, store: store)
         } detail: {
-            VStack(spacing: 0) {
-                if let banner = store.banner {
-                    HStack {
-                        Image(systemName: banner.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                            .foregroundStyle(banner.isError ? Color.orange : Color.green)
-                        Text(banner.text).textSelection(.enabled).lineLimit(4)
-                        Spacer()
-                        Button("关闭", systemImage: "xmark") { store.banner = nil }
-                            .labelStyle(.iconOnly).buttonStyle(.plain).accessibilityLabel("关闭提示")
-                    }
-                    .padding(.horizontal, 24).padding(.vertical, 10)
-                    .background(.quaternary.opacity(0.5))
-                }
-                ManagerContent(store: store, section: selection ?? .overview)
-                    .disabled(store.mutating)
-            }
-            .navigationTitle(selection?.rawValue ?? "概览")
-            .toolbar {
-                ToolbarItemGroup {
-                    if store.loading || store.mutating { ProgressView().controlSize(.small) }
-                    Button("刷新", systemImage: "arrow.clockwise") {
-                        Task {
-                            await store.refresh()
-                            if selection == .diagnostics { await store.diagnostics() }
-                        }
-                    }
-                    .help("刷新当前安装").keyboardShortcut("r").disabled(store.loading || store.mutating)
-                }
-            }
+            ManagerDetailView(store: store, selection: selection ?? .overview)
         }
         .task { store.startMonitoring(); await store.refresh() }
+    }
+}
+
+private struct ManagerSidebar: View {
+    @Binding var selection: ManagerSection?
+    let store: BridgeStore
+
+    var body: some View {
+        List(ManagerSection.allCases, selection: $selection) { section in
+            HStack(spacing: 8) {
+                Image(systemName: section.symbol)
+                    .symbolRenderingMode(.monochrome)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .frame(width: 18, alignment: .center)
+                    .foregroundStyle(selection == section ? Color.white : Color.accentColor)
+                    .accessibilityHidden(true)
+                Text(section.rawValue)
+            }
+            .tag(section)
+        }
+        .listStyle(.sidebar)
+        .navigationSplitViewColumnWidth(min: 178, ideal: 200, max: 245)
+        .safeAreaInset(edge: .bottom) {
+            VStack(alignment: .leading, spacing: 6) {
+                Divider()
+                StatusLight(store: store)
+                Text("Gemini Bridge Manager 1.3.0")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+            .padding(14)
+        }
+    }
+}
+
+private struct ManagerDetailView: View {
+    let store: BridgeStore
+    let selection: ManagerSection
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let banner = store.banner {
+                HStack {
+                    Image(systemName: banner.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .foregroundStyle(banner.isError ? Color.orange : Color.green)
+                    Text(banner.text).textSelection(.enabled).lineLimit(4)
+                    Spacer()
+                    Button("关闭", systemImage: "xmark") { store.banner = nil }
+                        .labelStyle(.iconOnly).buttonStyle(.plain).accessibilityLabel("关闭提示")
+                }
+                .padding(.horizontal, 24).padding(.vertical, 10)
+                .background(.quaternary.opacity(0.5))
+            }
+            ApprovalBannerList(store: store)
+            ManagerContent(store: store, section: selection)
+                .disabled(store.mutating)
+        }
+        .navigationTitle(selection.rawValue)
+        .toolbar {
+            ToolbarItemGroup {
+                if store.loading || store.mutating { ProgressView().controlSize(.small) }
+                Button("刷新", systemImage: "arrow.clockwise") {
+                    Task {
+                        await store.refresh()
+                        if selection == .diagnostics { await store.diagnostics() }
+                    }
+                }
+                .help("刷新当前安装").keyboardShortcut("r").disabled(store.loading || store.mutating)
+            }
+        }
     }
 }
 
@@ -102,13 +132,14 @@ struct ManagerContent: View {
     let section: ManagerSection
     var body: some View {
         if store.current == nil && section != .diagnostics {
-            ContentUnavailableView("未找到 v1.1.0", systemImage: "externaldrive.badge.questionmark",
-                                   description: Text("请先并存安装 v1.1.0，然后刷新。旧版安装可在“诊断与日志”中查看。"))
+            ContentUnavailableView("未找到 v1.3.0", systemImage: "externaldrive.badge.questionmark",
+                                   description: Text("请先并存安装 v1.3.0，然后刷新。旧版安装可在“诊断与日志”中查看。"))
         } else {
             switch section {
             case .overview: OverviewView(store: store)
             case .workspaces: WorkspacesView(store: store)
             case .modules: ModulesView(store: store)
+            case .remote: RemoteHostsView(store: store)
             case .snapshots: SnapshotsView(store: store)
             case .sessions: DaemonAndDCCView(store: store)
             case .diagnostics: DiagnosticsView(store: store)

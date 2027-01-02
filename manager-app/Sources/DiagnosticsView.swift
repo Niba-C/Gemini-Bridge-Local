@@ -92,7 +92,7 @@ private struct ProxyPanel: View {
                 }.disabled(value.isEmpty || value.utf8.count > 2048)
                 Button("清空全部", role: .destructive) { store.perform(.networkClear, "代理已清空") }
             }
-            Text("仅对新命令生效。代理值会传给子进程，请只在可信环境中使用。")
+            Text("仅对新命令生效。L0–L2 沙箱下由本机出口代理串联上游，凭据不会传给子进程；仅 L3 破窗直接继承。")
                 .font(.callout).foregroundStyle(.secondary)
         }
     }

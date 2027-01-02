@@ -24,12 +24,21 @@ final class BridgeStore {
     private(set) var snapshotList: SnapshotList?
     private(set) var details: [String: SnapshotDetail] = [:]
     private(set) var activity: [ActivityEntry] = []
+    private(set) var approvals: [ApprovalTicket] = []
+    private(set) var leases: [SandboxLease] = []
+    private(set) var remoteHosts: [RemoteHostSummary] = []
+    private(set) var remoteSummary: RemoteStatusSummary?
+    private(set) var remoteTestResults: [String: RemoteTestReport] = [:]
+    var pendingApprovals: [ApprovalTicket] { approvals.filter { $0.status == "pending_approval" } }
+    var activeL3Leases: [SandboxLease] { leases.filter { $0.level == "L3" } }
+    var activeRemoteLeases: [SandboxLease] { leases.filter { $0.scopeType == "remote" } }
     private(set) var companions: [CompanionReport.Row] = []
     private(set) var network: NetworkReport?
     private(set) var configCopied = false
     var outputLines = 80
     var menuIcon: String {
         if !daemonUp { return "bolt.slash" }
+        if !pendingApprovals.isEmpty || !activeL3Leases.isEmpty { return "exclamationmark.shield.fill" }
         if paused { return "pause.circle.fill" }
         if running > 0 { return "play.circle.fill" }
         return report?.ready == true ? "checkmark.circle" : "exclamationmark.circle"
@@ -54,10 +63,13 @@ final class BridgeStore {
     private(set) var logText = ""
     private(set) var loading = false
     private(set) var mutating = false
+    private(set) var busyTicketIDs: Set<String> = []
+    private(set) var testingRemoteHostIDs: Set<String> = []
     private(set) var pluginCommand: String?
     var banner: Banner?
     var conflict: Conflict?
 
+    @ObservationIgnored private var seenApprovalIDs: Set<String> = []
     @ObservationIgnored private var refreshID = UUID()
     @ObservationIgnored private var monitoring = false
     @ObservationIgnored private var sessionID: String?
@@ -73,7 +85,13 @@ final class BridgeStore {
     var paused: Bool { report?.paused == true }
     var daemonUp: Bool { report?.daemon?.alive == true }
     var dccEnabled: Bool { report?.modules?.dcc3D == true }
+    var remoteEnabled: Bool { report?.modules?.remoteEnabled == true }
     var running: Int { report?.activeSessions ?? 0 }
+    var menuLabel: String {
+        if !pendingApprovals.isEmpty { return "待审批 (\(pendingApprovals.count))" }
+        if !activeL3Leases.isEmpty { return "L3 破窗中" }
+        return stateText
+    }
     var stateText: String {
         guard current != nil else { return "未安装" }
         guard let report else { return loading ? "正在检查" : "状态未知" }
@@ -114,6 +132,11 @@ final class BridgeStore {
             sessions = []
             details = [:]
             activity = []
+            approvals = []
+            leases = []
+            remoteHosts = []
+            remoteSummary = nil
+            remoteTestResults = [:]
             companions = []
             snapshotList = nil
             editors = []
@@ -123,29 +146,31 @@ final class BridgeStore {
         loading = true
         defer { if id == refreshID { loading = false } }
         do {
-            async let doc = cli.data(.doctor)
-            async let folders = cli.get(.workspaces, WorkspaceList.self)
-            async let recent = cli.get(.snapshots, SnapshotList.self)
-            async let connections = cli.get(.clientConfig, ClientConfigSnippet.self)
-            let bytes = try await doc
+            let bytes = try await cli.data(.doctor)
             let result = try BridgeJSON.decode(DoctorReport.self, bytes)
             guard id == refreshID else { return }
             report = result
             rawReport = BridgeJSON.pretty(bytes)
-            let (areas, saved, client) = try await (folders, recent, connections)
+            let areas = try await cli.get(.workspaces, WorkspaceList.self)
             guard id == refreshID else { return }
             workspaces = areas.workspaces
-            snapshotList = saved
-            config = client
-            let available = Set(saved.snapshots.map(\.id))
-            details = details.filter { available.contains($0.key) }
             await loadActivity()
+            await loadSandboxState(expectedRefreshID: id)
+            if let saved = try? await cli.get(.snapshots, SnapshotList.self), id == refreshID {
+                snapshotList = saved
+                let available = Set(saved.snapshots.map(\.id))
+                details = details.filter { available.contains($0.key) }
+            }
+            if let client = try? await cli.get(.clientConfig, ClientConfigSnippet.self), id == refreshID {
+                config = client
+            }
             await refreshSessions()
         } catch {
             if id == refreshID && !Task.isCancelled {
                 report = nil
                 rawReport = ""
                 activity = []
+                approvals = []
                 notify(error.localizedDescription, error: true)
             }
         }
@@ -156,7 +181,8 @@ final class BridgeStore {
         monitoring = true
         Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(4))
+                let fast = self?.pendingApprovals.isEmpty == false || self?.activeL3Leases.isEmpty == false
+                try? await Task.sleep(for: .seconds(fast ? 2 : 4))
                 guard let self else { return }
                 if !self.loading && !self.mutating { await self.refreshOverview() }
             }
@@ -168,6 +194,43 @@ final class BridgeStore {
         if let response = try? await cli.get(.activity, ActivityReport.self) { activity = response.activity }
     }
 
+    private func loadSandboxState(expectedRefreshID: UUID? = nil) async {
+        let id = expectedRefreshID ?? refreshID
+        guard let cli else {
+            if id == refreshID { approvals = []; leases = []; remoteHosts = []; remoteSummary = nil }
+            return
+        }
+        if let leaseResp = try? await cli.get(.sandboxLeases(nil), LeaseList.self), id == refreshID {
+            leases = leaseResp.leases
+        }
+        if let remResp = try? await cli.get(.remoteList, RemoteHostsReport.self) {
+            if id == refreshID {
+                remoteHosts = remResp.hosts
+                remoteSummary = remResp.summary
+            }
+        } else if id == refreshID {
+            remoteHosts = []
+            remoteSummary = nil
+        }
+        guard id == refreshID else { return }
+        guard daemonUp else { approvals = []; return }
+        do {
+            let apResp = try await cli.get(.approvals(true), ApprovalList.self)
+            guard id == refreshID else { return }
+            let previous = seenApprovalIDs
+            let incoming = Set(apResp.approvals.map(\.ticketId))
+            approvals = apResp.approvals
+            seenApprovalIDs = incoming
+            #if !MANAGER_RENDER_TEST
+            if !incoming.subtracting(previous).isEmpty {
+                NSApp.requestUserAttention(.criticalRequest)
+            }
+            #endif
+        } catch {
+            if id == refreshID { approvals = [] }
+        }
+    }
+
     func refreshOverview() async {
         guard let cli else { return }
         let id = refreshID
@@ -176,9 +239,14 @@ final class BridgeStore {
             if id != refreshID { return }
             report = try BridgeJSON.decode(DoctorReport.self, bytes)
             await loadActivity()
-            let shown = workspaces.map { AccessSummary(name: $0.name, access: $0.access, expiresAt: $0.expiresAt) }
+            await loadSandboxState(expectedRefreshID: id)
+            let shown = workspaces.map {
+                AccessSummary(name: $0.name, access: $0.access, expiresAt: $0.expiresAt,
+                              allowRoExec: $0.allowRoExec ?? false,
+                              sandboxPresets: $0.sandboxPresets ?? [],
+                              allowLocalhost: $0.allowLocalhost ?? true)
+            }
             if report?.workspaces != shown {
-
                 workspaces = try await cli.get(.workspaces, WorkspaceList.self).workspaces
             }
             rawReport = BridgeJSON.pretty(bytes)
@@ -187,6 +255,7 @@ final class BridgeStore {
                 report = nil
                 rawReport = ""
                 activity = []
+                approvals = []
                 notify(error.localizedDescription, error: true)
             }
         }
@@ -259,6 +328,65 @@ final class BridgeStore {
             tools = try await env.toolchains
             network = try await cli.get(.networkShow, NetworkReport.self)
         } catch { notify(error.localizedDescription, error: true) }
+    }
+
+    func generateRemoteInitScript(
+        hostId: String,
+        osFamily: String,
+        cidrs: [String],
+        preset: String,
+        exchangeDir: String?,
+        comfyPort: Int,
+        keepCurrentUser: Bool = true,
+        allowAdminUsers: [String] = []
+    ) async throws -> RemoteInitScriptResult {
+        guard let cli else { throw BridgeCLIError.commandFailed("未找到当前安装") }
+        return try await cli.get(
+            .remoteInitScript(hostId, osFamily, cidrs, preset, exchangeDir, comfyPort, keepCurrentUser, allowAdminUsers),
+            RemoteInitScriptResult.self
+        )
+    }
+
+    func pairRemoteHost(code: String, cidrs: [String], displayName: String?, hostId: String?) async throws -> RemotePairResult {
+        guard let cli else { throw BridgeCLIError.commandFailed("未找到当前安装") }
+        let res = try await cli.get(.remotePair(code, cidrs, displayName, hostId), RemotePairResult.self)
+        await loadSandboxState()
+        return res
+    }
+
+    func runRemoteSelfTest(_ hostId: String) {
+        guard let cli, !testingRemoteHostIDs.contains(hostId) else { return }
+        testingRemoteHostIDs.insert(hostId)
+        Task {
+            defer { testingRemoteHostIDs.remove(hostId) }
+            do {
+                let res = try await cli.get(.remoteTest(hostId), RemoteTestReport.self)
+                remoteTestResults[hostId] = res
+                notify(res.ok ? "\(hostId) 安全自检全部通过" : "\(hostId) 安全自检存在未通过项", error: !res.ok)
+            } catch {
+                notify(error.localizedDescription, error: true)
+            }
+        }
+    }
+
+    func performUrgent(_ command: OwnerCommand, _ success: String, ticketId: String? = nil) {
+        guard let cli else { return }
+        if let ticketId {
+            guard !busyTicketIDs.contains(ticketId) else { return }
+            busyTicketIDs.insert(ticketId)
+        }
+        Task {
+            defer {
+                if let ticketId { busyTicketIDs.remove(ticketId) }
+            }
+            do {
+                _ = try await cli.data(command)
+                notify(success)
+                await refreshOverview()
+            } catch {
+                notify(error.localizedDescription, error: true)
+            }
+        }
     }
 
     func perform(_ command: OwnerCommand, _ success: String) {
